@@ -168,11 +168,13 @@ fn fuzzy_private_skip_reclaim_diff_and_stale() {
     fs::write(root.join("src/engine/main_loop.rs"), b"fn main_loop() {}\n").unwrap();
 
     let idx_path = tmp.path().join("srv.dqi");
+    let old_path = tmp.path().join("srv-old.dqi");
     let opts = ScanOptions {
         threads: 4,
         ..ScanOptions::default()
     };
     let s1 = scan_tree(&root, &opts).unwrap();
+    build_and_write_index(&s1, &old_path, 1).unwrap();
     build_and_write_index(&s1, &idx_path, 1).unwrap();
 
     let idx = MmapIndex::open(&idx_path).unwrap();
@@ -197,14 +199,21 @@ fn fuzzy_private_skip_reclaim_diff_and_stale() {
     assert_eq!(rec.shared_outside_files, 1);
     assert_eq!(rec.unique_reclaimable_apparent_bytes, 100_000);
     assert!(rec.shared_outside_alloc_bytes > 0);
+    use dq::analytics::{
+        append_history_snapshot, diff_since_history, find_recent_writes, list_history_snapshots,
+        parse_duration_secs,
+    };
+    append_history_snapshot(&idx, 10_000).unwrap();
     drop(idx);
 
-    // 4. Grow cache_b and re-scan -> auto-rotated `.prev` enables instant `diff_indexes`!
+    // 4. Grow cache_b and re-scan -> must NOT create duplicate `.prev`, and both explicit
+    //    `diff_indexes` and rolling `.history` (`since_secs = 0` & `86_400`) report the +500 KB growth!
     fs::write(root.join("cache_b/spike.bin"), vec![b'z'; 500_000]).unwrap();
     let s2 = scan_tree(&root, &opts).unwrap();
     build_and_write_index(&s2, &idx_path, 2).unwrap();
+    assert!(!prev_path_for(&idx_path).exists());
 
-    let old_idx = MmapIndex::open(&prev_path_for(&idx_path)).unwrap();
+    let old_idx = MmapIndex::open(&old_path).unwrap();
     let new_idx = MmapIndex::open(&idx_path).unwrap();
     let diff = diff_indexes(&old_idx, &new_idx, 250_000, 10, 4, true);
     assert_eq!(diff.total_delta_bytes, 500_000);
@@ -217,21 +226,17 @@ fn fuzzy_private_skip_reclaim_diff_and_stale() {
     assert!(!stale.folders.is_empty());
 
     // 6. Rolling dir-only `.history` + `diff_since_history` + single-index `find_recent_writes`
-    use dq::analytics::{
-        append_history_snapshot, diff_since_history, find_recent_writes, list_history_snapshots,
-        parse_duration_secs,
-    };
     assert_eq!(parse_duration_secs("24h").unwrap(), 86_400);
     assert_eq!(parse_duration_secs("7d").unwrap(), 7 * 86_400);
-    append_history_snapshot(&old_idx, 10_000).unwrap();
-    // Simulate a second snapshot written into the same `.history` file on `new_idx`
-    std::fs::copy(
-        dq::format::history_path_for(&prev_path_for(&idx_path)),
-        dq::format::history_path_for(&idx_path),
-    )
-    .unwrap();
+    append_history_snapshot(&new_idx, 10_000).unwrap();
     let snaps = list_history_snapshots(&idx_path).unwrap();
-    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps.len(), 2);
+
+    // Default `dq diff` (`since_secs = 0`) steps back from the just-recorded snapshot to the prior scan!
+    let hdiff_prev = diff_since_history(&new_idx, 0, 250_000, 10, 4, true).unwrap();
+    assert_eq!(hdiff_prev.total_delta_bytes, 500_000);
+    assert_eq!(hdiff_prev.top_grew[0].path, "cache_b");
+
     let hdiff = diff_since_history(&new_idx, 86_400, 250_000, 10, 4, true).unwrap();
     assert_eq!(hdiff.total_delta_bytes, 500_000);
     assert_eq!(hdiff.top_grew[0].path, "cache_b");

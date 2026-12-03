@@ -28,7 +28,7 @@ use dq::store::{
     discover_indexes, plan_disk_scan, remove_index_and_sidecars, repo_index_path_for,
     resolve_index_for_query, tree_index_path_for, ScanPlan,
 };
-use dq::trigram::{build_trigram_index, grep_index};
+use dq::trigram::{build_trigram_index_with_progress, grep_index, TrigramProgress};
 use dq::updater::{apply_delta_update, compact_index, DirtyEvent};
 use dq::watch::{current_journal_cursor, run_watch_daemon, update_once};
 
@@ -244,7 +244,7 @@ enum Commands {
 
     /// Instant snapshot diff ("what grew since yesterday?") between two .dqi indexes or rolling .history
     Diff {
-        /// Older index path (defaults to `<index>.prev` unless `--since` is set)
+        /// Older index path (defaults to previous `.history` snapshot, or `<index>.prev` if present)
         old_index: Option<PathBuf>,
         /// Newer index path (defaults to `<index>`)
         new_index: Option<PathBuf>,
@@ -353,6 +353,9 @@ enum Commands {
         /// Worker threads
         #[arg(short = 'j', long)]
         threads: Option<usize>,
+        /// Bypass the 500,000-file safety limit (for huge monorepos or full-disk indexes)
+        #[arg(long)]
+        force: bool,
     },
 
     /// Fast content search using <index>.trigram inverted index (falls back to parallel SIMD memmem)
@@ -577,6 +580,112 @@ impl ScanSpinner {
 }
 
 impl Drop for ScanSpinner {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+/// Live stderr progress bar for `dq grep-index` (exact % bar since candidate file count is known).
+struct TrigramSpinner {
+    progress: Arc<TrigramProgress>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TrigramSpinner {
+    fn start(label: String, progress: Arc<TrigramProgress>) -> Self {
+        let is_tty = unsafe { libc::isatty(libc::STDERR_FILENO) != 0 };
+        if !is_tty {
+            return Self {
+                progress,
+                handle: None,
+            };
+        }
+        let prog = Arc::clone(&progress);
+        let handle = std::thread::spawn(move || {
+            const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let t0 = Instant::now();
+            let mut tick = 0usize;
+            let mut drew = false;
+
+            while prog.phase.load(Ordering::Relaxed) < 3 {
+                let elapsed = t0.elapsed().as_secs_f64();
+                let ph = prog.phase.load(Ordering::Relaxed);
+                let spin = FRAMES[tick % FRAMES.len()];
+                tick += 1;
+
+                if elapsed >= 0.12 {
+                    drew = true;
+                    let mut stderr = std::io::stderr().lock();
+                    match ph {
+                        0 => {
+                            let _ = write!(
+                                stderr,
+                                "\r\x1b[2K{spin} Collecting text files in {label} · {:.1}s",
+                                elapsed
+                            );
+                        }
+                        1 => {
+                            let tot = prog.total_candidates.load(Ordering::Relaxed).max(1);
+                            let done = prog.processed.load(Ordering::Relaxed).min(tot);
+                            let bytes = prog.bytes_read.load(Ordering::Relaxed);
+                            let pct = (done as f64 / tot as f64) * 100.0;
+                            let filled = ((pct / 100.0) * 18.0).round() as usize;
+                            let bar: String = "█".repeat(filled) + &"░".repeat(18 - filled);
+                            let rate = if elapsed > 0.05 { done as f64 / elapsed } else { 0.0 };
+                            let _ = write!(
+                                stderr,
+                                "\r\x1b[2K{spin} Indexing content [{bar}] {:>3.0}%  {}/{} files · {} · {} · {:.1}s",
+                                pct,
+                                format_count(done),
+                                format_count(tot),
+                                format_bytes(bytes),
+                                format_rate(rate),
+                                elapsed
+                            );
+                        }
+                        _ => {
+                            let docs = prog.indexed_docs.load(Ordering::Relaxed);
+                            let bytes = prog.bytes_read.load(Ordering::Relaxed);
+                            let _ = write!(
+                                stderr,
+                                "\r\x1b[2K{spin} Sorting & writing trigram index ({} text files, {}) · {:.1}s",
+                                format_count(docs),
+                                format_bytes(bytes),
+                                elapsed
+                            );
+                        }
+                    }
+                    let _ = stderr.flush();
+                }
+
+                std::thread::sleep(Duration::from_millis(80));
+            }
+
+            if drew {
+                let mut stderr = std::io::stderr().lock();
+                let _ = write!(stderr, "\r\x1b[2K");
+                let _ = stderr.flush();
+            }
+        });
+        Self {
+            progress,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.progress.phase.store(3, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for TrigramSpinner {
     fn drop(&mut self) {
         self.stop_inner();
     }
@@ -1128,14 +1237,29 @@ fn run() -> Result<(), String> {
                 let r = diff_since_history(&live_idx, secs, min_abs, limit, depth, apparent)
                     .map_err(|e| format!("history diff failed: {e}"))?;
                 (format!("history(-{since_str})"), r)
-            } else {
-                let old_p = old_index.unwrap_or_else(|| prev_path_for(&new_p));
+            } else if let Some(old_p) = old_index {
                 let old_idx = MmapIndex::open(&old_p)
                     .map_err(|e| format!("open old snapshot {}: {e}", old_p.display()))?;
                 let new_idx = MmapIndex::open(&new_p)
                     .map_err(|e| format!("open new snapshot {}: {e}", new_p.display()))?;
                 let r = diff_indexes(&old_idx, &new_idx, min_abs, limit, depth, apparent);
                 (old_p.display().to_string(), r)
+            } else {
+                let legacy_prev = prev_path_for(&new_p);
+                if legacy_prev.is_file() {
+                    let old_idx = MmapIndex::open(&legacy_prev)
+                        .map_err(|e| format!("open old snapshot {}: {e}", legacy_prev.display()))?;
+                    let new_idx = MmapIndex::open(&new_p)
+                        .map_err(|e| format!("open new snapshot {}: {e}", new_p.display()))?;
+                    let r = diff_indexes(&old_idx, &new_idx, min_abs, limit, depth, apparent);
+                    (legacy_prev.display().to_string(), r)
+                } else {
+                    let live_idx = MmapIndex::open(&new_p)
+                        .map_err(|e| format!("open {}: {e}", new_p.display()))?;
+                    let r = diff_since_history(&live_idx, 0, min_abs, limit, depth, apparent)
+                        .map_err(|e| format!("history diff failed: {e}"))?;
+                    ("history(prev)".to_string(), r)
+                }
             };
 
             if json {
@@ -1497,13 +1621,16 @@ fn run() -> Result<(), String> {
             }
         }
 
-        Commands::GrepIndex { threads } => {
+        Commands::GrepIndex { threads, force } => {
             let index_path = resolve_index_for_query(explicit_index.as_deref(), None, true)?;
             let idx = MmapIndex::open(&index_path)
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
             let n_threads = threads.unwrap_or_else(|| ScanOptions::default().threads);
-            let stats = build_trigram_index(&idx, n_threads)
+            let prog = Arc::new(TrigramProgress::default());
+            let spinner = TrigramSpinner::start(idx.root_path().display().to_string(), Arc::clone(&prog));
+            let stats = build_trigram_index_with_progress(&idx, n_threads, Some(&prog), force)
                 .map_err(|e| format!("grep-index failed: {e}"))?;
+            spinner.finish();
             let pct = if stats.source_bytes > 0 {
                 (stats.index_bytes as f64 / stats.source_bytes as f64) * 100.0
             } else {

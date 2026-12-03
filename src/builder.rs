@@ -1,15 +1,15 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::slice;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::format::{
-    align_up_64, delta_path_for, fmask_path_for, meta_path_for, prev_path_for, DirRecord,
-    FileHeader, MetaRecord, NodeRecord, FLAG_KIND_MASK, HEADER_FLAG_FMASK_V2,
-    HEADER_FLAG_HAS_COW_BIT, HEADER_FLAG_HAS_MULTILINK, HEADER_FLAG_NUL_DELIM_NAMES,
-    HEADER_FLAG_ONE_FS, KIND_DIR, KIND_FILE, MAGIC, NO_NODE, VERSION,
+    align_up_64, delta_path_for, fmask_path_for, meta_path_for, DirRecord, FileHeader, MetaRecord,
+    NodeRecord, FLAG_KIND_MASK, HEADER_FLAG_FMASK_V2, HEADER_FLAG_HAS_COW_BIT,
+    HEADER_FLAG_HAS_MULTILINK, HEADER_FLAG_NUL_DELIM_NAMES, HEADER_FLAG_ONE_FS, KIND_DIR,
+    KIND_FILE, MAGIC, NO_NODE, VERSION,
 };
 use crate::fuzzy::char_mask_v2;
 use crate::scanner::{unpack_ref, ScanResult, ROOT_REF};
@@ -401,6 +401,24 @@ pub fn write_raw_index_v2(
     let tmp_meta = meta_path.with_extension(format!("meta.tmp.{}", std::process::id()));
     let tmp_fmask = fmask_path.with_extension(format!("fmask.tmp.{}", std::process::id()));
 
+    struct TmpFilesGuard {
+        paths: [PathBuf; 3],
+        armed: bool,
+    }
+    impl Drop for TmpFilesGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                for p in &self.paths {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+    let mut tmp_guard = TmpFilesGuard {
+        paths: [tmp_main.clone(), tmp_meta.clone(), tmp_fmask.clone()],
+        armed: true,
+    };
+
     // Write main index, cold `.meta` sidecar, and 64-bit fuzzy char-bitmask `.fmask` sidecar
     // concurrently on 3 threads, bypassing BufWriter double-copying on large contiguous arrays!
     let (main_res, meta_res, fmask_res) = std::thread::scope(|s| {
@@ -481,20 +499,12 @@ pub fn write_raw_index_v2(
     let meta_bytes = meta_res?;
     fmask_res?;
 
-    // Rotate any existing `.dqi` (+ `.meta`) to `<index>.prev` so `dq diff` works immediately!
-    if out_path.exists() {
-        let prev_main = prev_path_for(out_path);
-        let prev_meta = meta_path_for(&prev_main);
-        let _ = std::fs::rename(out_path, &prev_main);
-        if meta_path.exists() {
-            let _ = std::fs::rename(&meta_path, &prev_meta);
-        }
-    }
-
     // Rename sidecars first, then atomically swap main index.
+    // (`dq diff` uses the compact rolling `.history` file instead of duplicating `.dqi` into `.prev`.)
     std::fs::rename(&tmp_meta, &meta_path)?;
     std::fs::rename(&tmp_fmask, &fmask_path)?;
     std::fs::rename(&tmp_main, out_path)?;
+    tmp_guard.armed = false;
     Ok((index_bytes, meta_bytes))
 }
 

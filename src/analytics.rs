@@ -1742,6 +1742,21 @@ pub fn append_history_snapshot(idx: &MmapIndex, min_dir_bytes: u64) -> io::Resul
             let cutoff = now_unix - HISTORY_RETENTION_SECS;
             let raw = std::fs::read(&hist_path).unwrap_or_default();
             let tmp = hist_path.with_extension(format!("history.tmp.{}", std::process::id()));
+            struct TmpHistGuard {
+                path: PathBuf,
+                armed: bool,
+            }
+            impl Drop for TmpHistGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let _ = std::fs::remove_file(&self.path);
+                    }
+                }
+            }
+            let mut tmp_guard = TmpHistGuard {
+                path: tmp.clone(),
+                armed: true,
+            };
             let mut f = File::create(&tmp)?;
             let start_keep = existing.len().saturating_sub(HISTORY_MAX_SNAPSHOTS - 1);
             for snap in &existing[start_keep..] {
@@ -1755,6 +1770,7 @@ pub fn append_history_snapshot(idx: &MmapIndex, min_dir_bytes: u64) -> io::Resul
             f.write_all(&frame)?;
             drop(f);
             std::fs::rename(&tmp, &hist_path)?;
+            tmp_guard.armed = false;
             return Ok(entry_count as usize);
         }
     }
@@ -1812,17 +1828,40 @@ pub fn diff_since_history(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let target_ts = now_unix - (since_secs as i64);
+    let new_root_v = idx.node_view(NodeRef::Base(0));
 
-    let search_slice = if snaps.len() > 1 && (now_unix - snaps.last().unwrap().timestamp_unix).abs() < 5 {
-        &snaps[..snaps.len() - 1]
+    let chosen = if since_secs == 0 {
+        // Default `dq diff` (no `--since`): compare against the latest prior snapshot.
+        // If the newest snapshot matches the current live state (just recorded by `dq scan`),
+        // step back one snapshot so `dq diff` compares the previous scan against the new one.
+        if snaps.len() >= 2 {
+            let last = snaps.last().unwrap();
+            let matches_live = (now_unix - last.timestamp_unix).abs() < 5
+                || (last.total_alloc == new_root_v.alloc
+                    && last.total_size == new_root_v.size
+                    && last.total_files == new_root_v.subtree_files);
+            if matches_live {
+                &snaps[snaps.len() - 2]
+            } else {
+                last
+            }
+        } else {
+            &snaps[0]
+        }
     } else {
-        &snaps[..]
+        let target_ts = now_unix - (since_secs as i64);
+        let search_slice = if snaps.len() > 1
+            && (now_unix - snaps.last().unwrap().timestamp_unix).abs() < 5
+        {
+            &snaps[..snaps.len() - 1]
+        } else {
+            &snaps[..]
+        };
+        search_slice
+            .iter()
+            .min_by_key(|s| (s.timestamp_unix - target_ts).abs())
+            .unwrap()
     };
-    let chosen = search_slice
-        .iter()
-        .min_by_key(|s| (s.timestamp_unix - target_ts).abs())
-        .unwrap();
 
     // Decode old dir map borrowing `&[u8]` slices directly from `mmap` (ZERO heap allocs!)
     // Tuple: `(old_bytes, old_files, seen_in_live)`
@@ -1844,7 +1883,6 @@ pub fn diff_since_history(
         p += plen;
     }
 
-    let new_root_v = idx.node_view(NodeRef::Base(0));
     let total_old_bytes = if apparent { chosen.total_size } else { chosen.total_alloc };
     let total_new_bytes = if apparent { new_root_v.size } else { new_root_v.alloc };
     let total_delta_bytes = (total_new_bytes as i128) - (total_old_bytes as i128);

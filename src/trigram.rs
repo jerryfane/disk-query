@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::slice;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -24,6 +24,9 @@ pub const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
 const MAX_BLOCK_FREQ_NUM: usize = 3;
 const MAX_BLOCK_FREQ_DEN: usize = 4;
 const MAX_INDEXED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Safety limit for `dq grep-index` without `--force` so users don't accidentally trigram-index
+/// an entire multi-million-file home directory or full disk.
+pub const MAX_DEFAULT_GREP_INDEX_FILES: usize = 500_000;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -340,15 +343,37 @@ impl FastTrigramSet {
     }
 }
 
+/// Live progress counters for `dq grep-index` (updated once per 16-file block, zero contention).
+#[derive(Debug, Default)]
+pub struct TrigramProgress {
+    pub total_candidates: AtomicU64,
+    pub processed: AtomicU64,
+    pub indexed_docs: AtomicU64,
+    pub bytes_read: AtomicU64,
+    /// 0 = scanning index, 1 = reading files & extracting trigrams, 2 = sorting & writing, 3 = done
+    pub phase: AtomicU8,
+}
+
 /// Build an ultra-compact 16-file BFS-block inverted trigram sidecar (`<index>.trigram`, `DQT2`)
 /// over all non-binary text files in `idx`. Typically ~4-5% of raw source size!
 pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<TrigramBuildStats> {
+    build_trigram_index_with_progress(idx, threads, None, false)
+}
+
+/// Same as `build_trigram_index`, updating optional `TrigramProgress` counters for live TTY display.
+/// Refuses to index more than `MAX_DEFAULT_GREP_INDEX_FILES` candidate files unless `force` is true.
+pub fn build_trigram_index_with_progress(
+    idx: &MmapIndex,
+    threads: usize,
+    progress: Option<&TrigramProgress>,
+    force: bool,
+) -> io::Result<TrigramBuildStats> {
     let start = Instant::now();
     let nodes = idx.nodes();
     let slab = idx.names_slab();
 
     // 1. Collect eligible text file node IDs in BFS order (already directory-clustered!)
-    let mut candidate_ids: Vec<u32> = Vec::with_capacity(nodes.len() / 2);
+    let mut candidate_ids: Vec<u32> = Vec::with_capacity(nodes.len().min(MAX_DEFAULT_GREP_INDEX_FILES + 1) / 2);
     for (id, n) in nodes.iter().enumerate() {
         if !n.is_file() || n.size == 0 || n.size > MAX_INDEXED_FILE_BYTES {
             continue;
@@ -359,11 +384,25 @@ pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<Trigra
             continue;
         }
         candidate_ids.push(id as u32);
+        if !force && candidate_ids.len() > MAX_DEFAULT_GREP_INDEX_FILES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to trigram-index > {} candidate text files (index has {} total nodes). `dq grep-index` is meant for codebases/Git repos (e.g. `dq scan --git <repo> && dq grep-index`). Re-run with `--force` to index anyway.",
+                    MAX_DEFAULT_GREP_INDEX_FILES,
+                    nodes.len()
+                ),
+            ));
+        }
     }
 
     let n_threads = threads.clamp(1, 32);
     let total_cand = candidate_ids.len();
     let total_blocks_est = total_cand.div_ceil(BLOCK_SIZE);
+    if let Some(p) = progress {
+        p.total_candidates.store(total_cand as u64, Ordering::Relaxed);
+        p.phase.store(1, Ordering::Relaxed);
+    }
 
     // 2. Process in 16-file blocks in parallel using L2-resident 256 KiB bitset per worker!
     let next_block = AtomicUsize::new(0);
@@ -392,6 +431,7 @@ pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<Trigra
                     }
                     let end_idx = (start_idx + BLOCK_SIZE).min(cand_ref.len());
                     let mut block_docs = Vec::with_capacity(end_idx - start_idx);
+                    let mut block_bytes = 0u64;
 
                     for &nid in &cand_ref[start_idx..end_idx] {
                         let expected_sz = nodes[nid as usize].size as usize;
@@ -403,9 +443,23 @@ pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<Trigra
                         if memchr::memchr(0, &file_buf[..probe_len]).is_some() {
                             continue;
                         }
-                        local_bytes += file_buf.len();
+                        let flen = file_buf.len();
+                        local_bytes += flen;
+                        block_bytes += flen as u64;
                         tri_set.extract(&file_buf);
                         block_docs.push(nid);
+                    }
+
+                    if let Some(p) = progress {
+                        p.processed
+                            .fetch_add((end_idx - start_idx) as u64, Ordering::Relaxed);
+                        if !block_docs.is_empty() {
+                            p.indexed_docs
+                                .fetch_add(block_docs.len() as u64, Ordering::Relaxed);
+                        }
+                        if block_bytes > 0 {
+                            p.bytes_read.fetch_add(block_bytes, Ordering::Relaxed);
+                        }
                     }
 
                     if !block_docs.is_empty() {
@@ -423,6 +477,10 @@ pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<Trigra
             });
         }
     });
+
+    if let Some(p) = progress {
+        p.phase.store(2, Ordering::Relaxed);
+    }
 
     let mut raw_blocks = valid_docs_per_block.into_inner().unwrap();
     raw_blocks.sort_unstable_by_key(|(bi, _, _)| *bi);
@@ -627,6 +685,22 @@ pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<Trigra
         built_at_unix,
     };
 
+    struct TmpFileGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+    impl Drop for TmpFileGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+    let mut tmp_guard = TmpFileGuard {
+        path: tmp_path.clone(),
+        armed: true,
+    };
+
     let mut f = File::create(&tmp_path)?;
     let write_pad = |f: &mut File, n: u64| -> io::Result<()> {
         const ZEROS: [u8; 64] = [0u8; 64];
@@ -661,6 +735,7 @@ pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<Trigra
     }
     drop(f);
     std::fs::rename(&tmp_path, &out_path)?;
+    tmp_guard.armed = false;
 
     Ok(TrigramBuildStats {
         docs_indexed,
