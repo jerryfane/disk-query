@@ -54,3 +54,33 @@ sq bench ~/Projects
 ```
 
 Use `-i <path>` / `--index <path>` to target a specific `.sqi` file, `-x` (`--one-file-system`) to stay on one mount, and `-j <N>` to set worker threads.
+
+## Benchmarks
+
+### macOS APFS (1.23M nodes, 165 GiB, Apple Silicon, warm cache)
+
+| Tool | Time | Output | Follow-up `top` / `find` |
+|---|---:|---|---:|
+| **`sq`** | **`3.16s` walk / `4.48s` total** | **Persistent `.sqi` + `.meta` mmap index (`105 MiB`)** | **`~40 µs` mmap (`~30 ms` CLI)** |
+| `dumac` (`getattrlistbulk`) | `4.97s` | Single total size only | re-walk (`4.97s`) |
+| `dua` v3.1.0 | `7.25s` | Top-level aggregate only | re-walk (`7.25s`) |
+| `diskus` v0.9.0 | `9.11s` | Single total size only | re-walk (`9.11s`) |
+| `dust` v1.2.8 | `9.46s` | Printed tree only | re-walk (`9.46s`) |
+| `gdu` v5.39.0 | `12.60s` (`14.05s` mem) | JSON dump (`107 MiB`) / in-memory | re-parse / re-walk |
+| `erdtree` v3.1.2 (`-. -i`) | `21.35s` | Printed tree | re-walk (`21.35s`) |
+| `ncdu` v2.9.2 (Zig) | `42.82s` | JSON dump (`87 MiB`) | re-parse JSON |
+| `/usr/bin/du -sk` | `50.89s` | Single total size | re-walk (`50.89s`) |
+
+*(For reference, `fd -HI` — filenames only, zero `stat`/size calls — took `2.35s` on the same tree.)*
+
+### Linux NVMe ZFS (8.70M nodes, 537 GiB, 16-CPU cgroup, warm cache)
+
+| Tool | Time | Output | Follow-up `top` / `find` |
+|---|---:|---|---:|
+| **`sq`** | **`8.99s` walk / `11.75s` total** (`968k/s` warm; `24.5s` cooler ARC) | **Persistent `.sqi` + `.meta` mmap index (`681 MiB`)** | **`38 µs` `top` / `9.2 ms` `find`** |
+| `gdu` v5.39.0 | `21.15s` | In-memory tree only | re-walk (`21.15s`) |
+| `diskus` v0.9.0 (`-j 32`) | `26.53s` | Single total size only | re-walk (`26.53s`) |
+| `dua` v3.1.0 (`-t 16`) | `31.81s` | Top-level aggregate only | re-walk (`31.81s`) |
+| `dust` v1.2.8 (`-t 16`) | `189.99s` | Printed tree only | re-walk (`190s`) |
+| `GNU du -skx` | `225.40s` | Single total size | re-walk (`225s`) |
+
