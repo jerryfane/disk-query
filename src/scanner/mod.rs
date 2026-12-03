@@ -1,0 +1,936 @@
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+
+use crossbeam_deque::{Injector, Steal, Stealer, Worker};
+use rustc_hash::FxHashSet;
+
+use crate::format::{
+    FLAG_HARDLINK_DEDUP, FLAG_READ_ERROR, KIND_DIR, KIND_FILE, KIND_OTHER, KIND_SYMLINK,
+};
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+mod fallback;
+
+pub const ROOT_REF: u64 = u64::MAX;
+
+#[inline]
+pub fn pack_ref(worker_id: usize, local_idx: usize) -> u64 {
+    ((worker_id as u64) << 32) | (local_idx as u64)
+}
+
+#[inline]
+pub fn unpack_ref(r: u64) -> (usize, usize) {
+    ((r >> 32) as usize, (r & 0xFFFF_FFFF) as usize)
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    pub one_file_system: bool,
+    pub threads: usize,
+    pub exclude_paths: Vec<PathBuf>,
+    pub skip_virtual_fs: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        #[cfg(target_os = "macos")]
+        let threads = macos::default_optimal_threads();
+        #[cfg(target_os = "linux")]
+        let threads = linux::default_optimal_threads();
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let threads = thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 64))
+            .unwrap_or(8);
+
+        Self {
+            one_file_system: false,
+            threads,
+            exclude_paths: Vec::new(),
+            skip_virtual_fs: true,
+        }
+    }
+}
+
+/// Compact scan-time node stored in per-thread local slabs (zero global mutex contention).
+#[derive(Debug, Clone, Copy)]
+pub struct RawNode {
+    pub parent_ref: u64,
+    pub name_offset: u64,
+    pub name_len: u16,
+    pub flags: u8,
+    pub self_alloc: u64,
+    pub self_size: u64,
+    pub mtime_sec: i64,
+    pub inode: u64,
+    pub dev: u64,
+}
+
+pub struct WorkerSlab {
+    pub nodes: Vec<RawNode>,
+    pub names: Vec<u8>,
+}
+
+impl WorkerSlab {
+    pub fn with_capacity(nodes_cap: usize, names_cap: usize) -> Self {
+        Self {
+            nodes: Vec::with_capacity(nodes_cap),
+            names: Vec::with_capacity(names_cap),
+        }
+    }
+
+    #[inline]
+    pub fn push_node(&mut self, name: &[u8], mut node: RawNode) -> usize {
+        let off = self.names.len() as u64;
+        let len = name.len().min(u16::MAX as usize);
+        self.names.extend_from_slice(&name[..len]);
+        node.name_offset = off;
+        node.name_len = len as u16;
+        let idx = self.nodes.len();
+        self.nodes.push(node);
+        idx
+    }
+}
+
+/// Entry returned by single-directory native OS readers (reused by incremental updater).
+#[derive(Debug, Clone)]
+pub struct DirEntryMeta {
+    pub name: Vec<u8>,
+    pub kind: u8,
+    pub self_alloc: u64,
+    pub self_size: u64,
+    pub mtime_sec: i64,
+    pub inode: u64,
+    pub dev: u64,
+    pub nlink: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RootMeta {
+    pub kind: u8,
+    pub self_alloc: u64,
+    pub self_size: u64,
+    pub mtime_sec: i64,
+    pub inode: u64,
+    pub dev: u64,
+}
+
+pub struct ScanResult {
+    pub root_path: PathBuf,
+    pub root_meta: RootMeta,
+    pub slabs: Vec<WorkerSlab>,
+    pub total_nodes: usize,
+    pub read_errors: usize,
+    pub duration_ms: u64,
+    pub one_file_system: bool,
+}
+
+/// 64-shard concurrent set for deduplicating hardlinks (ONLY touched when `nlink > 1`)
+/// and detecting cross-device / firmlink directory cycles.
+pub struct ShardedInodeSet {
+    shards: Vec<Mutex<FxHashSet<(u64, u64)>>>,
+}
+
+impl ShardedInodeSet {
+    pub fn new() -> Self {
+        let mut shards = Vec::with_capacity(64);
+        for _ in 0..64 {
+            shards.push(Mutex::new(FxHashSet::default()));
+        }
+        Self { shards }
+    }
+
+    #[inline]
+    pub fn insert(&self, dev: u64, ino: u64) -> bool {
+        let h = (ino.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ dev) as usize;
+        let shard = &self.shards[h & 63];
+        shard.lock().unwrap().insert((dev, ino))
+    }
+}
+
+struct DirTask {
+    parent_ref: u64,
+    path_bytes: Vec<u8>,
+    expected_entries: u32,
+    #[cfg(target_os = "linux")]
+    parent_dev: u64,
+    #[cfg(target_os = "linux")]
+    is_root: bool,
+}
+
+/// Read a single directory using the fastest available OS syscall (`getattrlistbulk` on macOS,
+/// `getdents64` + `statx` on Linux).
+pub fn read_dir_entries(path: &Path, scratch: &mut Vec<u8>) -> Result<Vec<DirEntryMeta>, std::io::Error> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_dir_bulk(path, scratch)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::read_dir_fast(path, scratch)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = scratch;
+        fallback::read_dir_posix(path)
+    }
+}
+
+/// Stat a single path (non-following) to get root or entry metadata.
+pub fn stat_path(path: &Path) -> Result<RootMeta, std::io::Error> {
+    use std::ffi::CString;
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL in path"))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::lstat(cpath.as_ptr(), &mut st) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let kind = match st.st_mode & libc::S_IFMT {
+        libc::S_IFREG => KIND_FILE,
+        libc::S_IFDIR => KIND_DIR,
+        libc::S_IFLNK => KIND_SYMLINK,
+        _ => KIND_OTHER,
+    };
+    let alloc = (st.st_blocks.max(0) as u64).saturating_mul(512);
+    let size = st.st_size.max(0) as u64;
+    Ok(RootMeta {
+        kind,
+        self_alloc: if kind == KIND_FILE { alloc } else { 0 },
+        self_size: if kind == KIND_FILE { size } else { 0 },
+        mtime_sec: st.st_mtime as i64,
+        inode: st.st_ino as u64,
+        dev: st.st_dev as u64,
+    })
+}
+
+#[inline]
+fn is_skipped_bytes(full_path: &[u8], options: &ScanOptions, _root_is_slash: bool) -> bool {
+    if options.skip_virtual_fs {
+        #[cfg(target_os = "linux")]
+        {
+            if full_path == b"/proc"
+                || full_path == b"/sys"
+                || full_path == b"/dev"
+                || full_path == b"/run"
+            {
+                return true;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Skip /dev, external /Volumes, and /System/Volumes (which holds both the Data
+            // firmlink duplicate AND read-only Apple Preboot/Update/VM/xarts cryptex mounts).
+            if full_path == b"/dev"
+                || (_root_is_slash && full_path == b"/System/Volumes")
+                || (_root_is_slash && full_path == b"/Volumes")
+            {
+                return true;
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = root_is_slash;
+            if full_path == b"/proc" || full_path == b"/sys" || full_path == b"/dev" {
+                return true;
+            }
+        }
+    }
+    if !options.exclude_paths.is_empty() {
+        for ex in &options.exclude_paths {
+            if full_path == ex.as_os_str().as_bytes() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Local DFS child descriptor referencing bytes directly inside the worker's own `slab.names`.
+#[derive(Clone, Copy)]
+struct LocalChildDir {
+    node_local_idx: usize,
+    name_off: usize,
+    name_len: usize,
+    expected_entries: u32,
+    #[cfg(target_os = "linux")]
+    inode: u64,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct WorkerCtx<'a> {
+    worker_id: usize,
+    num_threads: usize,
+    root_dev: u64,
+    root_is_slash: bool,
+    opts: &'a ScanOptions,
+    local_q: &'a Worker<DirTask>,
+    hardlinks: &'a ShardedInodeSet,
+    visited_cross_dirs: &'a ShardedInodeSet,
+    pending: &'a AtomicUsize,
+    idle_workers: &'a AtomicUsize,
+    read_errors: &'a AtomicUsize,
+    slab: &'a mut WorkerSlab,
+    scratch: &'a mut Vec<u8>,
+    #[cfg(target_os = "linux")]
+    linux_state: &'a mut linux::LinuxWorkerState,
+    path_buf: &'a mut Vec<u8>,
+    /// Reusable stack-frame arena of child directories across recursion depths (ZERO per-dir Vec allocs!)
+    dir_stack: &'a mut Vec<LocalChildDir>,
+}
+
+/// Hybrid local `openat` DFS + demand-driven work-stealing walk:
+/// - Keeps parent `dirfd` open on the stack up to depth 40 -> eliminates ~99% of root-to-leaf
+///   `namei()` VFS lock walks!
+/// - Uses a single reusable `dir_stack` Vec across all depths -> ZERO heap allocs per directory!
+/// - Skips empty subdirs (`expected_entries == 0`) with ZERO syscalls!
+/// - Skips 2nd EOF `getattrlistbulk` call whenever `seen >= expected_entries`!
+/// - Demand-driven stealing: checks `idle_workers > 0` dynamically on every sibling so idle
+///   cores get fed immediately while busy periods keep 99%+ of opens on fast `openat()`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn walk_open_fd(
+    ctx: &mut WorkerCtx<'_>,
+    dirfd: libc::c_int,
+    parent_ref: u64,
+    parent_dev: u64,
+    expected_entries: u32,
+    depth: usize,
+) {
+    let sub_start = ctx.dir_stack.len();
+    let base_path_len = ctx.path_buf.len();
+    let has_exclusions = ctx.root_is_slash || !ctx.opts.exclude_paths.is_empty();
+
+    let res = {
+        #[cfg(target_os = "macos")]
+        {
+            macos::read_dir_fd_visit(
+                dirfd,
+                expected_entries,
+                ctx.scratch,
+                |name, kind, mut self_alloc, mut self_size, mtime_sec, inode, dev, nlink, dir_ec| {
+                    if ctx.opts.one_file_system && dev != 0 && dev != ctx.root_dev {
+                        return;
+                    }
+                    let mut flags = kind;
+                    if kind == KIND_FILE {
+                        if nlink > 1 && inode != 0 && !ctx.hardlinks.insert(dev, inode) {
+                            flags |= FLAG_HARDLINK_DEDUP;
+                            self_alloc = 0;
+                            self_size = 0;
+                        }
+                        ctx.slab.push_node(
+                            name,
+                            RawNode {
+                                parent_ref,
+                                name_offset: 0,
+                                name_len: 0,
+                                flags,
+                                self_alloc,
+                                self_size,
+                                mtime_sec,
+                                inode,
+                                dev,
+                            },
+                        );
+                    } else if kind == KIND_DIR {
+                        // Only check path skip rules when scanning `/` or explicit `--exclude` is set
+                        if has_exclusions {
+                            ctx.path_buf.truncate(base_path_len);
+                            if base_path_len > 1 {
+                                ctx.path_buf.push(b'/');
+                            }
+                            ctx.path_buf.extend_from_slice(name);
+                            let skip = is_skipped_bytes(ctx.path_buf, ctx.opts, ctx.root_is_slash);
+                            ctx.path_buf.truncate(base_path_len);
+                            if skip {
+                                return;
+                            }
+                        }
+                        // Only touch visited_cross_dirs mutex when crossing devices or scanning `/` (firmlinks)
+                        if (ctx.root_is_slash || (dev != 0 && dev != ctx.root_dev))
+                            && inode != 0
+                            && !ctx.visited_cross_dirs.insert(dev, inode)
+                        {
+                            return;
+                        }
+                        let name_off = ctx.slab.names.len();
+                        let local_idx = ctx.slab.push_node(
+                            name,
+                            RawNode {
+                                parent_ref,
+                                name_offset: 0,
+                                name_len: 0,
+                                flags: KIND_DIR,
+                                self_alloc: 0,
+                                self_size: 0,
+                                mtime_sec,
+                                inode,
+                                dev,
+                            },
+                        );
+                        // Fast skip: empty directory needs ZERO openat/getattrlistbulk syscalls!
+                        // Note: on macOS sealed `/` volume, APFS firmlinks (/Users, /Applications,
+                        // /Library, /opt, /usr/local, /private) report dir_ec == 0 on the sealed
+                        // stub even though the firmlinked target on Data volume is non-empty!
+                        let on_sealed_root = ctx.root_is_slash && (dev == 0 || dev == ctx.root_dev);
+                        let effective_ec = if on_sealed_root { u32::MAX } else { dir_ec };
+                        if effective_ec != 0 {
+                            ctx.dir_stack.push(LocalChildDir {
+                                node_local_idx: local_idx,
+                                name_off,
+                                name_len: name.len().min(u16::MAX as usize),
+                                expected_entries: effective_ec,
+                            });
+                        }
+                    } else {
+                        ctx.slab.push_node(
+                            name,
+                            RawNode {
+                                parent_ref,
+                                name_offset: 0,
+                                name_len: 0,
+                                flags,
+                                self_alloc,
+                                self_size,
+                                mtime_sec,
+                                inode,
+                                dev,
+                            },
+                        );
+                    }
+                },
+            )
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::read_dir_fd_visit(
+                dirfd,
+                parent_dev,
+                expected_entries,
+                true,
+                ctx.scratch,
+                ctx.linux_state,
+                |name, kind, mut self_alloc, mut self_size, mtime_sec, inode, dev, nlink, dir_ec| {
+                    if ctx.opts.one_file_system && dev != 0 && dev != ctx.root_dev {
+                        return;
+                    }
+                    let mut flags = kind;
+                    if kind == KIND_FILE {
+                        if nlink > 1 && inode != 0 && !ctx.hardlinks.insert(dev, inode) {
+                            flags |= FLAG_HARDLINK_DEDUP;
+                            self_alloc = 0;
+                            self_size = 0;
+                        }
+                        ctx.slab.push_node(
+                            name,
+                            RawNode {
+                                parent_ref,
+                                name_offset: 0,
+                                name_len: 0,
+                                flags,
+                                self_alloc,
+                                self_size,
+                                mtime_sec,
+                                inode,
+                                dev,
+                            },
+                        );
+                    } else if kind == KIND_DIR {
+                        if has_exclusions {
+                            ctx.path_buf.truncate(base_path_len);
+                            if base_path_len > 1 {
+                                ctx.path_buf.push(b'/');
+                            }
+                            ctx.path_buf.extend_from_slice(name);
+                            let skip = is_skipped_bytes(ctx.path_buf, ctx.opts, ctx.root_is_slash);
+                            ctx.path_buf.truncate(base_path_len);
+                            if skip {
+                                return;
+                            }
+                        }
+                        let name_off = ctx.slab.names.len();
+                        let local_idx = ctx.slab.push_node(
+                            name,
+                            RawNode {
+                                parent_ref,
+                                name_offset: 0,
+                                name_len: 0,
+                                flags: KIND_DIR,
+                                self_alloc: 0,
+                                self_size: 0,
+                                mtime_sec,
+                                inode,
+                                dev,
+                            },
+                        );
+                        ctx.dir_stack.push(LocalChildDir {
+                            node_local_idx: local_idx,
+                            name_off,
+                            name_len: name.len().min(u16::MAX as usize),
+                            expected_entries: dir_ec,
+                            inode,
+                        });
+                    } else {
+                        ctx.slab.push_node(
+                            name,
+                            RawNode {
+                                parent_ref,
+                                name_offset: 0,
+                                name_len: 0,
+                                flags,
+                                self_alloc,
+                                self_size,
+                                mtime_sec,
+                                inode,
+                                dev,
+                            },
+                        );
+                    }
+                },
+            )
+        }
+    };
+
+    let sub_end = ctx.dir_stack.len();
+    if res.is_err() {
+        ctx.dir_stack.truncate(sub_start);
+        ctx.read_errors.fetch_add(1, Ordering::Relaxed);
+        let (pw, pidx) = unpack_ref(parent_ref);
+        if pw == ctx.worker_id && pidx < ctx.slab.nodes.len() {
+            ctx.slab.nodes[pidx].flags |= FLAG_READ_ERROR;
+        }
+        return;
+    }
+
+    if sub_end == sub_start {
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    if sub_end - sub_start > 2 {
+        ctx.dir_stack[sub_start..sub_end].sort_unstable_by_key(|d| d.inode);
+    }
+
+    // Demand-driven sharing with a small 2x-thread work buffer (capped at 2 spills/dir):
+    // eliminates idle worker sleep (`__semwait_signal == 0`) while keeping >95% opens on `openat()`.
+    let mut spilled = 0usize;
+    for idx in sub_start..sub_end {
+        let sd = ctx.dir_stack[idx];
+        let child_ref = pack_ref(ctx.worker_id, sd.node_local_idx);
+        let remaining = sub_end - idx;
+
+        let idle_now = ctx.idle_workers.load(Ordering::Relaxed);
+        let want_spill = depth >= 40
+            || (remaining > 1
+                && (idle_now > 0
+                    || (spilled < 2
+                        && ctx.pending.load(Ordering::Relaxed) < ctx.num_threads * 2)));
+
+        if want_spill {
+            let mut full = Vec::with_capacity(base_path_len + 1 + sd.name_len);
+            full.extend_from_slice(&ctx.path_buf[..base_path_len]);
+            if base_path_len > 1 || (base_path_len == 1 && ctx.path_buf[0] != b'/') {
+                full.push(b'/');
+            }
+            full.extend_from_slice(&ctx.slab.names[sd.name_off..sd.name_off + sd.name_len]);
+            ctx.pending.fetch_add(1, Ordering::AcqRel);
+            ctx.local_q.push(DirTask {
+                parent_ref: child_ref,
+                path_bytes: full,
+                expected_entries: sd.expected_entries,
+                #[cfg(target_os = "linux")]
+                parent_dev,
+                #[cfg(target_os = "linux")]
+                is_root: false,
+            });
+            spilled += 1;
+            continue;
+        }
+
+        // Fast local path: openat(parent_fd, child_name) — ZERO root-to-leaf namei walk, ZERO heap alloc!
+        let opened = {
+            let child_name = &ctx.slab.names[sd.name_off..sd.name_off + sd.name_len];
+            #[cfg(target_os = "macos")]
+            {
+                macos::open_dir_fd(Some(dirfd), child_name)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                linux::open_dir_fd(Some(dirfd), child_name)
+            }
+        };
+
+        match opened {
+            Ok(child_fd) => {
+                #[cfg(target_os = "linux")]
+                let child_dev = match linux::fstat_dir_fd(child_fd.0) {
+                    Ok((mtime, ino, dev)) => {
+                        let node = &mut ctx.slab.nodes[sd.node_local_idx];
+                        node.mtime_sec = mtime;
+                        node.inode = ino;
+                        node.dev = dev;
+                        if ctx.opts.one_file_system && dev != 0 && dev != ctx.root_dev {
+                            drop(child_fd);
+                            continue;
+                        }
+                        if (ctx.root_is_slash || (dev != 0 && dev != ctx.root_dev))
+                            && ino != 0
+                            && !ctx.visited_cross_dirs.insert(dev, ino)
+                        {
+                            drop(child_fd);
+                            continue;
+                        }
+                        dev
+                    }
+                    Err(_) => parent_dev,
+                };
+                #[cfg(not(target_os = "linux"))]
+                let child_dev = parent_dev;
+
+                ctx.path_buf.truncate(base_path_len);
+                if base_path_len > 1 || (base_path_len == 1 && ctx.path_buf[0] != b'/') {
+                    ctx.path_buf.push(b'/');
+                }
+                let child_name = &ctx.slab.names[sd.name_off..sd.name_off + sd.name_len];
+                ctx.path_buf.extend_from_slice(child_name);
+
+                walk_open_fd(
+                    ctx,
+                    child_fd.0,
+                    child_ref,
+                    child_dev,
+                    sd.expected_entries,
+                    depth + 1,
+                );
+                drop(child_fd);
+                ctx.path_buf.truncate(base_path_len);
+            }
+            Err(_) => {
+                ctx.read_errors.fetch_add(1, Ordering::Relaxed);
+                ctx.slab.nodes[sd.node_local_idx].flags |= FLAG_READ_ERROR;
+            }
+        }
+    }
+    ctx.dir_stack.truncate(sub_start);
+}
+
+/// Full parallel work-stealing + local-openat-DFS scan of `root`.
+pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::io::Error> {
+    let start = Instant::now();
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root_meta = stat_path(&canonical_root)?;
+    let root_dev = root_meta.dev;
+    let root_is_slash = canonical_root.as_os_str().as_bytes() == b"/";
+
+    let num_threads = options.threads.max(1);
+    let injector = Arc::new(Injector::<DirTask>::new());
+    let hardlinks = Arc::new(ShardedInodeSet::new());
+    let visited_cross_dirs = Arc::new(ShardedInodeSet::new());
+    let pending = Arc::new(AtomicUsize::new(0));
+    let idle_workers = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let read_errors = Arc::new(AtomicUsize::new(0));
+
+    visited_cross_dirs.insert(root_meta.dev, root_meta.inode);
+    if root_meta.kind == KIND_DIR {
+        pending.fetch_add(1, Ordering::AcqRel);
+        injector.push(DirTask {
+            parent_ref: pack_ref(0, 0),
+            path_bytes: canonical_root.as_os_str().as_bytes().to_vec(),
+            expected_entries: u32::MAX,
+            #[cfg(target_os = "linux")]
+            parent_dev: root_dev,
+            #[cfg(target_os = "linux")]
+            is_root: true,
+        });
+    }
+
+    let mut workers: Vec<Worker<DirTask>> = Vec::with_capacity(num_threads);
+    let mut stealers_vec: Vec<Stealer<DirTask>> = Vec::with_capacity(num_threads);
+    for _ in 0..num_threads {
+        let w = Worker::new_lifo();
+        stealers_vec.push(w.stealer());
+        workers.push(w);
+    }
+    let stealers = Arc::new(stealers_vec);
+
+    let slabs: Vec<WorkerSlab> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(num_threads);
+        for (worker_id, local_q) in workers.into_iter().enumerate() {
+            let injector = Arc::clone(&injector);
+            let stealers = Arc::clone(&stealers);
+            let hardlinks = Arc::clone(&hardlinks);
+            let visited_cross_dirs = Arc::clone(&visited_cross_dirs);
+            let pending = Arc::clone(&pending);
+            let idle_workers = Arc::clone(&idle_workers);
+            let done = Arc::clone(&done);
+            let read_errors = Arc::clone(&read_errors);
+            let opts = options.clone();
+            let root_name_bytes = canonical_root
+                .file_name()
+                .map(|s| s.as_bytes().to_vec())
+                .unwrap_or_else(|| canonical_root.as_os_str().as_bytes().to_vec());
+
+            handles.push(scope.spawn(move || {
+                #[cfg(target_os = "macos")]
+                macos::set_worker_qos();
+                #[cfg(target_os = "linux")]
+                linux::set_worker_qos();
+
+                let mut slab = WorkerSlab::with_capacity(65_536, 1024 * 1024);
+                let mut scratch = vec![0u8; 128 * 1024];
+                #[cfg(target_os = "linux")]
+                let mut linux_state = linux::LinuxWorkerState::new();
+                let mut path_buf = Vec::with_capacity(4096);
+                let mut dir_stack: Vec<LocalChildDir> = Vec::with_capacity(512);
+
+                if worker_id == 0 {
+                    slab.push_node(
+                        &root_name_bytes,
+                        RawNode {
+                            parent_ref: ROOT_REF,
+                            name_offset: 0,
+                            name_len: 0,
+                            flags: root_meta.kind,
+                            self_alloc: root_meta.self_alloc,
+                            self_size: root_meta.self_size,
+                            mtime_sec: root_meta.mtime_sec,
+                            inode: root_meta.inode,
+                            dev: root_meta.dev,
+                        },
+                    );
+                }
+
+                let mut idle_spins: u32 = 0;
+                let mut marked_idle = false;
+
+                loop {
+                    let task = pop_task(&local_q, &injector, &stealers, worker_id);
+                    let Some(task) = task else {
+                        if pending.load(Ordering::Acquire) == 0 || done.load(Ordering::Acquire) {
+                            if marked_idle {
+                                idle_workers.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            break;
+                        }
+                        if !marked_idle {
+                            idle_workers.fetch_add(1, Ordering::Relaxed);
+                            marked_idle = true;
+                        }
+                        idle_spins += 1;
+                        if idle_spins < 64 {
+                            std::hint::spin_loop();
+                        } else if idle_spins < 256 {
+                            thread::yield_now();
+                        } else {
+                            thread::sleep(std::time::Duration::from_micros(50));
+                        }
+                        continue;
+                    };
+                    if marked_idle {
+                        idle_workers.fetch_sub(1, Ordering::Relaxed);
+                        marked_idle = false;
+                    }
+                    idle_spins = 0;
+
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    {
+                        let opened = {
+                            #[cfg(target_os = "macos")]
+                            {
+                                macos::open_dir_fd(None, &task.path_bytes)
+                            }
+                            #[cfg(target_os = "linux")]
+                            {
+                                linux::open_dir_fd(None, &task.path_bytes)
+                            }
+                        };
+                        match opened {
+                            Ok(fd) => {
+                                #[cfg(target_os = "linux")]
+                                let task_dev = if task.is_root {
+                                    root_dev
+                                } else {
+                                    match linux::fstat_dir_fd(fd.0) {
+                                        Ok((mtime, ino, dev)) => {
+                                            let (pw, pidx) = unpack_ref(task.parent_ref);
+                                            if pw == worker_id && pidx < slab.nodes.len() {
+                                                slab.nodes[pidx].mtime_sec = mtime;
+                                                slab.nodes[pidx].inode = ino;
+                                                slab.nodes[pidx].dev = dev;
+                                            }
+                                            if opts.one_file_system && dev != 0 && dev != root_dev {
+                                                drop(fd);
+                                                if pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                                    done.store(true, Ordering::Release);
+                                                }
+                                                continue;
+                                            }
+                                            if (root_is_slash || (dev != 0 && dev != root_dev))
+                                                && ino != 0
+                                                && !visited_cross_dirs.insert(dev, ino)
+                                            {
+                                                drop(fd);
+                                                if pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                                    done.store(true, Ordering::Release);
+                                                }
+                                                continue;
+                                            }
+                                            dev
+                                        }
+                                        Err(_) => task.parent_dev,
+                                    }
+                                };
+                                #[cfg(not(target_os = "linux"))]
+                                let task_dev = root_dev;
+
+                                path_buf.clear();
+                                path_buf.extend_from_slice(&task.path_bytes);
+                                let mut ctx = WorkerCtx {
+                                    worker_id,
+                                    num_threads,
+                                    root_dev,
+                                    root_is_slash,
+                                    opts: &opts,
+                                    local_q: &local_q,
+                                    hardlinks: &hardlinks,
+                                    visited_cross_dirs: &visited_cross_dirs,
+                                    pending: &pending,
+                                    idle_workers: &idle_workers,
+                                    read_errors: &read_errors,
+                                    slab: &mut slab,
+                                    scratch: &mut scratch,
+                                    #[cfg(target_os = "linux")]
+                                    linux_state: &mut linux_state,
+                                    path_buf: &mut path_buf,
+                                    dir_stack: &mut dir_stack,
+                                };
+                                walk_open_fd(
+                                    &mut ctx,
+                                    fd.0,
+                                    task.parent_ref,
+                                    task_dev,
+                                    task.expected_entries,
+                                    0,
+                                );
+                            }
+                            Err(_) => {
+                                read_errors.fetch_add(1, Ordering::Relaxed);
+                                let (pw, pidx) = unpack_ref(task.parent_ref);
+                                if pw == worker_id && pidx < slab.nodes.len() {
+                                    slab.nodes[pidx].flags |= FLAG_READ_ERROR;
+                                }
+                            }
+                        }
+                    }
+
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    {
+                        use std::ffi::OsStr;
+                        let p = Path::new(OsStr::from_bytes(&task.path_bytes));
+                        if let Ok(entries) = fallback::read_dir_posix(p) {
+                            for entry in entries {
+                                if opts.one_file_system && entry.dev != 0 && entry.dev != root_dev {
+                                    continue;
+                                }
+                                let mut flags = entry.kind;
+                                let mut self_alloc = entry.self_alloc;
+                                let mut self_size = entry.self_size;
+                                if entry.kind == KIND_FILE {
+                                    if entry.nlink > 1 && entry.inode != 0 && !hardlinks.insert(entry.dev, entry.inode) {
+                                        flags |= FLAG_HARDLINK_DEDUP;
+                                        self_alloc = 0;
+                                        self_size = 0;
+                                    }
+                                    slab.push_node(&entry.name, RawNode {
+                                        parent_ref: task.parent_ref, name_offset: 0, name_len: 0,
+                                        flags, self_alloc, self_size, mtime_sec: entry.mtime_sec,
+                                        inode: entry.inode, dev: entry.dev,
+                                    });
+                                } else if entry.kind == KIND_DIR {
+                                    let child_path = p.join(OsStr::from_bytes(&entry.name));
+                                    if is_skipped_bytes(child_path.as_os_str().as_bytes(), &opts, root_is_slash) {
+                                        continue;
+                                    }
+                                    let local_idx = slab.push_node(&entry.name, RawNode {
+                                        parent_ref: task.parent_ref, name_offset: 0, name_len: 0,
+                                        flags: KIND_DIR, self_alloc: 0, self_size: 0,
+                                        mtime_sec: entry.mtime_sec, inode: entry.inode, dev: entry.dev,
+                                    });
+                                    pending.fetch_add(1, Ordering::AcqRel);
+                                    local_q.push(DirTask {
+                                        parent_ref: pack_ref(worker_id, local_idx),
+                                        path_bytes: child_path.as_os_str().as_bytes().to_vec(),
+                                        expected_entries: u32::MAX,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    if pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        done.store(true, Ordering::Release);
+                    }
+                }
+
+                slab
+            }));
+        }
+
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("scanner worker panicked"))
+            .collect()
+    });
+
+    let total_nodes: usize = slabs.iter().map(|s| s.nodes.len()).sum();
+    let duration_ms = start.elapsed().as_millis() as u64;
+
+    Ok(ScanResult {
+        root_path: canonical_root,
+        root_meta,
+        slabs,
+        total_nodes,
+        read_errors: read_errors.load(Ordering::Relaxed),
+        duration_ms,
+        one_file_system: options.one_file_system,
+    })
+}
+
+#[inline]
+fn pop_task(
+    local: &Worker<DirTask>,
+    injector: &Injector<DirTask>,
+    stealers: &[Stealer<DirTask>],
+    self_id: usize,
+) -> Option<DirTask> {
+    if let Some(t) = local.pop() {
+        return Some(t);
+    }
+    loop {
+        match injector.steal_batch_and_pop(local) {
+            Steal::Success(t) => return Some(t),
+            Steal::Empty => break,
+            Steal::Retry => continue,
+        }
+    }
+    let n = stealers.len();
+    for offset in 1..n {
+        let idx = (self_id + offset) % n;
+        loop {
+            match stealers[idx].steal_batch_and_pop(local) {
+                Steal::Success(t) => return Some(t),
+                Steal::Empty => break,
+                Steal::Retry => continue,
+            }
+        }
+    }
+    None
+}

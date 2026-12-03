@@ -1,0 +1,4 @@
+/target
+*.sqi
+*.sqi.*
+.DS_Store
