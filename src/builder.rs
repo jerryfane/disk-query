@@ -6,10 +6,11 @@ use std::slice;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::format::{
-    align_up_64, delta_path_for, meta_path_for, DirRecord, FileHeader, MetaRecord, NodeRecord,
-    FLAG_KIND_MASK, HEADER_FLAG_NUL_DELIM_NAMES, HEADER_FLAG_ONE_FS, KIND_DIR, KIND_FILE, MAGIC,
-    NO_NODE, VERSION,
+    align_up_64, delta_path_for, fmask_path_for, meta_path_for, prev_path_for, DirRecord,
+    FileHeader, MetaRecord, NodeRecord, FLAG_KIND_MASK, HEADER_FLAG_NUL_DELIM_NAMES,
+    HEADER_FLAG_ONE_FS, KIND_DIR, KIND_FILE, MAGIC, NO_NODE, VERSION,
 };
+use crate::fuzzy::char_mask;
 use crate::scanner::{unpack_ref, ScanResult, ROOT_REF};
 
 pub struct BuildSummary {
@@ -388,12 +389,14 @@ pub fn write_raw_index_v2(
     };
 
     let meta_path = meta_path_for(out_path);
+    let fmask_path = fmask_path_for(out_path);
     let tmp_main = out_path.with_extension(format!("sqi.tmp.{}", std::process::id()));
     let tmp_meta = meta_path.with_extension(format!("meta.tmp.{}", std::process::id()));
+    let tmp_fmask = fmask_path.with_extension(format!("fmask.tmp.{}", std::process::id()));
 
-    // Write main index and cold `.meta` sidecar concurrently on 2 threads,
-    // bypassing BufWriter double-copying on large contiguous arrays!
-    let (main_res, meta_res) = std::thread::scope(|s| {
+    // Write main index, cold `.meta` sidecar, and 64-bit fuzzy char-bitmask `.fmask` sidecar
+    // concurrently on 3 threads, bypassing BufWriter double-copying on large contiguous arrays!
+    let (main_res, meta_res, fmask_res) = std::thread::scope(|s| {
         let meta_handle = s.spawn(|| -> io::Result<u64> {
             let mut f = File::create(&tmp_meta)?;
             let meta_bytes = unsafe {
@@ -404,6 +407,24 @@ pub fn write_raw_index_v2(
             };
             f.write_all(meta_bytes)?;
             Ok(meta_bytes.len() as u64)
+        });
+
+        let fmask_handle = s.spawn(|| -> io::Result<()> {
+            let mut masks: Vec<u64> = Vec::with_capacity(nodes.len());
+            for n in nodes {
+                let off = n.name_offset() as usize;
+                let len = n.name_len() as usize;
+                masks.push(char_mask(&names[off..off + len]));
+            }
+            let mut f = File::create(&tmp_fmask)?;
+            let raw = unsafe {
+                slice::from_raw_parts(
+                    masks.as_ptr() as *const u8,
+                    masks.len() * std::mem::size_of::<u64>(),
+                )
+            };
+            f.write_all(raw)?;
+            Ok(())
         });
 
         let main_res: io::Result<u64> = (|| {
@@ -445,14 +466,27 @@ pub fn write_raw_index_v2(
         })();
 
         let meta_res = meta_handle.join().expect("meta writer thread panicked");
-        (main_res, meta_res)
+        let fmask_res = fmask_handle.join().expect("fmask writer thread panicked");
+        (main_res, meta_res, fmask_res)
     });
 
     let index_bytes = main_res?;
     let meta_bytes = meta_res?;
+    fmask_res?;
 
-    // Rename meta first, then atomically swap main index.
+    // Rotate any existing `.sqi` (+ `.meta`) to `<index>.prev` so `sq diff` works immediately!
+    if out_path.exists() {
+        let prev_main = prev_path_for(out_path);
+        let prev_meta = meta_path_for(&prev_main);
+        let _ = std::fs::rename(out_path, &prev_main);
+        if meta_path.exists() {
+            let _ = std::fs::rename(&meta_path, &prev_meta);
+        }
+    }
+
+    // Rename sidecars first, then atomically swap main index.
     std::fs::rename(&tmp_meta, &meta_path)?;
+    std::fs::rename(&tmp_fmask, &fmask_path)?;
     std::fs::rename(&tmp_main, out_path)?;
     Ok((index_bytes, meta_bytes))
 }

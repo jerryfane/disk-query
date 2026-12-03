@@ -12,9 +12,9 @@ use memmap2::Mmap;
 
 use crate::delta::{DeltaOverlay, NodeRef};
 use crate::format::{
-    delta_path_for, format_bytes, meta_path_for, DirRecord, FileHeader, MetaRecord, NodeRecord,
-    FLAG_KIND_MASK, HEADER_FLAG_NUL_DELIM_NAMES, KIND_DIR, KIND_FILE, KIND_SYMLINK, MAGIC, NO_NODE,
-    VERSION,
+    delta_path_for, fmask_path_for, format_bytes, meta_path_for, DirRecord, FileHeader, MetaRecord,
+    NodeRecord, FLAG_KIND_MASK, HEADER_FLAG_NUL_DELIM_NAMES, KIND_DIR, KIND_FILE, KIND_SYMLINK,
+    MAGIC, NO_NODE, VERSION,
 };
 
 /// Unified live view of any node (whether from the immutable base `.sqi` or the `.delta` overlay).
@@ -52,6 +52,7 @@ impl NodeView {
 /// and parallel multi-core `top --recursive` + SIMD `find`.
 pub struct MmapIndex {
     mmap: Mmap,
+    fmask_mmap: Option<Mmap>,
     header: FileHeader,
     index_path: PathBuf,
     overlay: Option<DeltaOverlay>,
@@ -96,11 +97,31 @@ impl MmapIndex {
         let overlay =
             DeltaOverlay::load(&delta_path, header.built_at_unix, header.node_count).unwrap_or(None);
 
+        let fmask_path = fmask_path_for(path);
+        let expected_fmask_len = (header.node_count as usize) * std::mem::size_of::<u64>();
+        let fmask_mmap = File::open(&fmask_path)
+            .ok()
+            .and_then(|f| unsafe { Mmap::map(&f).ok() })
+            .filter(|m| m.len() == expected_fmask_len && (m.as_ptr() as usize) % 8 == 0);
+
         Ok(Self {
             mmap,
+            fmask_mmap,
             header,
             index_path: path.to_path_buf(),
             overlay,
+        })
+    }
+
+    #[inline]
+    pub fn index_path(&self) -> &Path {
+        &self.index_path
+    }
+
+    #[inline]
+    pub fn fmasks(&self) -> Option<&[u64]> {
+        self.fmask_mmap.as_ref().map(|m| unsafe {
+            slice::from_raw_parts(m.as_ptr() as *const u64, self.header.node_count as usize)
         })
     }
 
@@ -646,6 +667,19 @@ impl MmapIndex {
         apparent: bool,
         case_insensitive: bool,
     ) -> Vec<NodeRef> {
+        self.find_with_threads(needle, start, min_bytes, limit, apparent, case_insensitive, None)
+    }
+
+    pub fn find_with_threads(
+        &self,
+        needle: &str,
+        start: NodeRef,
+        min_bytes: u64,
+        limit: usize,
+        apparent: bool,
+        case_insensitive: bool,
+        threads_opt: Option<usize>,
+    ) -> Vec<NodeRef> {
         let nodes = self.nodes();
         if limit == 0 || nodes.is_empty() {
             return Vec::new();
@@ -658,9 +692,13 @@ impl MmapIndex {
             && (self.header.flags & HEADER_FLAG_NUL_DELIM_NAMES) != 0
         {
             let slab = self.names_slab();
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(2, 12))
-                .unwrap_or(6);
+            let threads = threads_opt
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get().clamp(2, 12))
+                        .unwrap_or(6)
+                })
+                .max(1);
             let n_chunks = if slab.len() < 1024 * 1024 { 1 } else { threads };
 
             // Split slab strictly at NUL boundaries so no filename is ever split across chunks.

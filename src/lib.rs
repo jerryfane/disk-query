@@ -1,7 +1,11 @@
+pub mod analytics;
 pub mod builder;
 pub mod delta;
 pub mod format;
+pub mod fuzzy;
+pub mod git;
 pub mod index;
 pub mod scanner;
+pub mod trigram;
 pub mod updater;
 pub mod watch;

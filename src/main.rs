@@ -1,14 +1,19 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 
+use sq::analytics::{diff_indexes, find_stale_folders, json_escape, true_reclaimable};
 use sq::builder::build_and_write_index;
 use sq::delta::NodeRef;
-use sq::format::{format_bytes, parse_size};
+use sq::format::{format_bytes, parse_size, prev_path_for};
+use sq::fuzzy::fuzzy_search;
+use sq::git::{git_status, scan_git_tree};
 use sq::index::MmapIndex;
 use sq::scanner::{scan_tree, ScanOptions};
+use sq::trigram::{build_trigram_index, grep_index};
 use sq::updater::compact_index;
 use sq::watch::{current_journal_cursor, run_watch_daemon, update_once};
 
@@ -16,7 +21,7 @@ use sq::watch::{current_journal_cursor, run_watch_daemon, update_once};
 #[command(
     name = "sq",
     version,
-    about = "Ultra-fast full-disk file tree indexer with SQI2 zero-copy mmap queries and SQD2 delta updates"
+    about = "Ultra-fast full-disk & Git file tree indexer with zero-copy mmap queries, fuzzy/trigram search, and snapshot diffs"
 )]
 struct Cli {
     /// Path to the binary index file (.sqi)
@@ -29,9 +34,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Full parallel scan of a directory or disk into a compact SQI2 index
+    /// Parallel scan of a directory, disk, or Git workspace into a compact SQI2 index
     Scan {
-        /// Root directory to index (e.g. / or /Users/me or /nvme/guests)
+        /// Root directory to index (e.g. / or ~/Projects or /nvme/guests)
         #[arg(default_value = ".")]
         root: PathBuf,
         /// Stay on one filesystem (do not cross mount boundaries)
@@ -43,6 +48,18 @@ enum Commands {
         /// Exclude exact directory path(s) (repeatable)
         #[arg(long = "exclude")]
         exclude: Vec<PathBuf>,
+        /// Load additional .gitignore-syntax exclude rules from file
+        #[arg(long = "exclude-file")]
+        exclude_file: Option<PathBuf>,
+        /// Include private/sensitive folders (.ssh, .gnupg, .aws, Keychains, etc.) that are skipped by default
+        #[arg(long)]
+        include_private: bool,
+        /// Git-aware fast scan using .git/index mmap + .gitignore pruning (works on single repos & multi-repo workspaces)
+        #[arg(long)]
+        git: bool,
+        /// With --git: index only tracked files straight from .git/index (zero directory walks)
+        #[arg(long)]
+        tracked_only: bool,
         /// Do not skip virtual/auxiliary filesystems (/proc, /sys, /dev, /System/Volumes)
         #[arg(long)]
         no_skip_virtual: bool,
@@ -102,9 +119,12 @@ enum Commands {
         /// Only show directories
         #[arg(long)]
         dirs: bool,
-        /// Search recursively across entire subtree (multi-threaded from root!)
+        /// Search recursively across entire subtree (multi-threaded from root)
         #[arg(short = 'r', long)]
         recursive: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Instant formatted directory tree with sizes and percentages
@@ -126,9 +146,12 @@ enum Commands {
     Stat {
         /// Path inside the index (defaults to index root)
         path: Option<PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 
-    /// Multi-threaded SIMD-accelerated search across all indexed names
+    /// Multi-threaded SIMD-accelerated substring search across all indexed names
     Find {
         /// Substring to match in filenames/dirnames
         pattern: String,
@@ -147,12 +170,136 @@ enum Commands {
         /// Use apparent logical bytes instead of allocated disk usage
         #[arg(long)]
         apparent: bool,
+        /// Worker threads
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Ultra-fast 64-bit bitmask + boundary-aware fuzzy file finder across indexed names/paths
+    Fuzzy {
+        /// Fuzzy query (supports multi-segment paths like `src/main.rs`)
+        query: String,
+        /// Maximum results
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        /// Only match files (skip directories)
+        #[arg(long)]
+        files: bool,
+        /// Allowed typos (0 = strict subsequence, 1 = 1-typo tolerant; default: auto)
+        #[arg(long)]
+        typos: Option<u8>,
+        /// Worker threads
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Instant snapshot diff ("what grew since yesterday?") between two .sqi indexes
+    Diff {
+        /// Older index path (defaults to `<index>.prev`)
+        old_index: Option<PathBuf>,
+        /// Newer index path (defaults to `<index>`)
+        new_index: Option<PathBuf>,
+        /// Minimum absolute byte delta to report (e.g. 10M, 1G)
+        #[arg(long, default_value = "1M")]
+        min_delta: String,
+        /// Maximum directory depth to compare
+        #[arg(short = 'd', long, default_value_t = 6)]
+        depth: usize,
+        /// Maximum entries per section (grew / shrank)
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        /// Compare apparent logical bytes instead of allocated disk blocks
+        #[arg(long)]
+        apparent: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show true unique space freed if a folder were deleted (excludes hardlinks shared outside)
+    Reclaim {
+        /// Path inside the index (defaults to index root)
+        path: Option<PathBuf>,
+        /// Worker threads
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Find largest folders untouched for N+ days (ideal for spotting stale caches)
+    Stale {
+        /// Optional subtree root inside the index
+        path: Option<PathBuf>,
+        /// Minimum age in days since any file in the folder was modified
+        #[arg(long, default_value_t = 7)]
+        days: u64,
+        /// Minimum folder size (e.g. 100M, 1G)
+        #[arg(long, default_value = "100M")]
+        min_size: String,
+        /// Maximum folders to report
+        #[arg(short = 'n', long, default_value_t = 25)]
+        limit: usize,
+        /// Sort/filter by apparent logical bytes instead of allocated disk blocks
+        #[arg(long)]
+        apparent: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Parallel Git status via zero-copy .git/index mmap + OS-native bulk stat (no libgit2)
+    GitStatus {
+        /// Path to Git repository root
+        #[arg(default_value = ".")]
+        repo: PathBuf,
+        /// Worker threads
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+        /// Skip untracked file discovery (only check tracked files for modifications/deletions)
+        #[arg(long)]
+        no_untracked: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Build compact 16-file block inverted trigram sidecar (<index>.trigram) for instant sq grep
+    GrepIndex {
+        /// Worker threads
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+    },
+
+    /// Fast content search using <index>.trigram inverted index (falls back to parallel SIMD memmem)
+    Grep {
+        /// Literal substring pattern to search file contents for
+        pattern: String,
+        /// Case-insensitive match
+        #[arg(short = 'I', long)]
+        ignore_case: bool,
+        /// Maximum matching lines
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+        /// Worker threads
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show index & delta overlay metadata
     Info,
 
-    /// Benchmark scan speed, parallel recursive top, and parallel SIMD find
+    /// Benchmark scan speed, parallel recursive top, parallel SIMD find, and fuzzy search
     Bench {
         /// Directory to benchmark
         #[arg(default_value = ".")]
@@ -184,6 +331,14 @@ fn resolve_target(idx: &MmapIndex, path: Option<&Path>) -> Result<NodeRef, Strin
     }
 }
 
+fn format_signed_bytes(delta: i128) -> String {
+    if delta >= 0 {
+        format!("+{}", format_bytes(delta as u64))
+    } else {
+        format!("-{}", format_bytes((-delta) as u64))
+    }
+}
+
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
     let index_path = expand_index_path(&cli.index);
@@ -194,6 +349,10 @@ fn run() -> Result<(), String> {
             one_file_system,
             threads,
             exclude,
+            exclude_file,
+            include_private,
+            git,
+            tracked_only,
             no_skip_virtual,
         } => {
             let mut opts = ScanOptions::default();
@@ -203,10 +362,25 @@ fn run() -> Result<(), String> {
             }
             opts.exclude_paths = exclude;
             opts.skip_virtual_fs = !no_skip_virtual;
+            opts.skip_private = !include_private;
+            if let Some(ef) = exclude_file {
+                let mut rules = opts
+                    .ignore_rules
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                rules.add_file(&ef);
+                opts.ignore_rules = Some(Arc::new(rules));
+            }
 
             let total_start = Instant::now();
             let cursor = current_journal_cursor();
-            let scan = scan_tree(&root, &opts).map_err(|e| format!("scan failed: {e}"))?;
+            let scan = if git {
+                scan_git_tree(&root, opts.threads, tracked_only)
+                    .map_err(|e| format!("git scan failed: {e}"))?
+            } else {
+                scan_tree(&root, &opts).map_err(|e| format!("scan failed: {e}"))?
+            };
             let build_start = Instant::now();
             let summary = build_and_write_index(&scan, &index_path, cursor)
                 .map_err(|e| format!("write index failed: {e}"))?;
@@ -297,6 +471,7 @@ fn run() -> Result<(), String> {
             files,
             dirs,
             recursive,
+            json,
         } => {
             let t0 = Instant::now();
             let idx = MmapIndex::open(&index_path)
@@ -311,32 +486,55 @@ fn run() -> Result<(), String> {
             let results = idx.top(start, limit, apparent, files, dirs, recursive);
             let elapsed_us = t0.elapsed().as_micros();
 
-            println!(
-                "{:>10}  {:>6}  {:>9}  {}",
-                if apparent { "APPARENT" } else { "ALLOCATED" },
-                "SHARE",
-                "FILES",
-                "PATH"
-            );
-            for r in results {
-                let v = idx.node_view(r);
-                let val = if apparent { v.size } else { v.alloc };
-                let pct = (val as f64 / denom as f64) * 100.0;
-                let suffix = if v.is_dir() { "/" } else { "" };
-                let display = if recursive {
-                    idx.full_path(r).display().to_string()
-                } else {
-                    idx.name_lossy(r).into_owned()
-                };
+            if json {
+                print!("{{\"query_us\":{elapsed_us},\"items\":[");
+                for (i, r) in results.iter().enumerate() {
+                    let v = idx.node_view(*r);
+                    let val = if apparent { v.size } else { v.alloc };
+                    let pct = (val as f64 / denom as f64) * 100.0;
+                    let full = idx.full_path(*r).display().to_string();
+                    if i > 0 {
+                        print!(",");
+                    }
+                    print!(
+                        "{{\"path\":{},\"is_dir\":{},\"alloc_bytes\":{},\"apparent_bytes\":{},\"files\":{},\"share_pct\":{:.2}}}",
+                        json_escape(&full),
+                        v.is_dir(),
+                        v.alloc,
+                        v.size,
+                        v.subtree_files,
+                        pct
+                    );
+                }
+                println!("]}}");
+            } else {
                 println!(
-                    "{:>10}  {:5.1}%  {:>9}  {}{suffix}",
-                    format_bytes(val),
-                    pct,
-                    v.subtree_files,
-                    display
+                    "{:>10}  {:>6}  {:>9}  {}",
+                    if apparent { "APPARENT" } else { "ALLOCATED" },
+                    "SHARE",
+                    "FILES",
+                    "PATH"
                 );
+                for r in results {
+                    let v = idx.node_view(r);
+                    let val = if apparent { v.size } else { v.alloc };
+                    let pct = (val as f64 / denom as f64) * 100.0;
+                    let suffix = if v.is_dir() { "/" } else { "" };
+                    let display = if recursive {
+                        idx.full_path(r).display().to_string()
+                    } else {
+                        idx.name_lossy(r).into_owned()
+                    };
+                    println!(
+                        "{:>10}  {:5.1}%  {:>9}  {}{suffix}",
+                        format_bytes(val),
+                        pct,
+                        v.subtree_files,
+                        display
+                    );
+                }
+                eprintln!("(query served from mmap in {elapsed_us} µs)");
             }
-            eprintln!("(query served from mmap in {elapsed_us} µs)");
         }
 
         Commands::Tree {
@@ -355,7 +553,7 @@ fn run() -> Result<(), String> {
             eprintln!("(query served from mmap in {elapsed_us} µs)");
         }
 
-        Commands::Stat { path } => {
+        Commands::Stat { path, json } => {
             let t0 = Instant::now();
             let idx = MmapIndex::open(&index_path)
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
@@ -376,26 +574,41 @@ fn run() -> Result<(), String> {
                 }
             };
             let elapsed_us = t0.elapsed().as_micros();
-            println!("Path:           {}", idx.full_path(r).display());
-            println!(
-                "Type:           {}",
-                if v.is_dir() {
-                    "directory"
-                } else if v.is_file() {
-                    "file"
-                } else if v.is_symlink() {
-                    "symlink"
-                } else {
-                    "other"
-                }
-            );
-            println!("Allocated:      {} ({} B)", format_bytes(v.alloc), v.alloc);
-            println!("Apparent:       {} ({} B)", format_bytes(v.size), v.size);
-            println!("Subtree files:  {}", v.subtree_files);
-            println!("Subtree dirs:   {}", v.subtree_dirs);
-            println!("Direct entries: {}", v.child_count);
-            println!("Inode / mtime:  {} / {}", ino, mtime);
-            eprintln!("(query served from mmap in {elapsed_us} µs)");
+            let full = idx.full_path(r).display().to_string();
+            let kind_str = if v.is_dir() {
+                "directory"
+            } else if v.is_file() {
+                "file"
+            } else if v.is_symlink() {
+                "symlink"
+            } else {
+                "other"
+            };
+            if json {
+                println!(
+                    "{{\"path\":{},\"type\":{},\"alloc_bytes\":{},\"apparent_bytes\":{},\"subtree_files\":{},\"subtree_dirs\":{},\"direct_entries\":{},\"inode\":{},\"mtime_unix\":{},\"query_us\":{}}}",
+                    json_escape(&full),
+                    json_escape(kind_str),
+                    v.alloc,
+                    v.size,
+                    v.subtree_files,
+                    v.subtree_dirs,
+                    v.child_count,
+                    ino,
+                    mtime,
+                    elapsed_us
+                );
+            } else {
+                println!("Path:           {full}");
+                println!("Type:           {kind_str}");
+                println!("Allocated:      {} ({} B)", format_bytes(v.alloc), v.alloc);
+                println!("Apparent:       {} ({} B)", format_bytes(v.size), v.size);
+                println!("Subtree files:  {}", v.subtree_files);
+                println!("Subtree dirs:   {}", v.subtree_dirs);
+                println!("Direct entries: {}", v.child_count);
+                println!("Inode / mtime:  {} / {}", ino, mtime);
+                eprintln!("(query served from mmap in {elapsed_us} µs)");
+            }
         }
 
         Commands::Find {
@@ -405,6 +618,8 @@ fn run() -> Result<(), String> {
             limit,
             ignore_case,
             apparent,
+            threads,
+            json,
         } => {
             let min_bytes = match min_size {
                 Some(s) => parse_size(&s)?,
@@ -414,19 +629,412 @@ fn run() -> Result<(), String> {
             let idx = MmapIndex::open(&index_path)
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
             let start = resolve_target(&idx, path.as_deref())?;
-            let hits = idx.find(&pattern, start, min_bytes, limit, apparent, ignore_case);
+            let hits = idx.find_with_threads(&pattern, start, min_bytes, limit, apparent, ignore_case, threads);
             let elapsed_us = t0.elapsed().as_micros();
-            for r in hits {
-                let v = idx.node_view(r);
-                let val = if apparent { v.size } else { v.alloc };
-                let suffix = if v.is_dir() { "/" } else { "" };
+            if json {
+                print!("{{\"query_us\":{elapsed_us},\"hits\":[");
+                for (i, r) in hits.iter().enumerate() {
+                    let v = idx.node_view(*r);
+                    let full = idx.full_path(*r).display().to_string();
+                    if i > 0 {
+                        print!(",");
+                    }
+                    print!(
+                        "{{\"path\":{},\"is_dir\":{},\"alloc_bytes\":{},\"apparent_bytes\":{}}}",
+                        json_escape(&full),
+                        v.is_dir(),
+                        v.alloc,
+                        v.size
+                    );
+                }
+                println!("]}}");
+            } else {
+                for r in hits {
+                    let v = idx.node_view(r);
+                    let val = if apparent { v.size } else { v.alloc };
+                    let suffix = if v.is_dir() { "/" } else { "" };
+                    println!(
+                        "{:>10}  {}{suffix}",
+                        format_bytes(val),
+                        idx.full_path(r).display()
+                    );
+                }
+                eprintln!("(search served from mmap in {elapsed_us} µs)");
+            }
+        }
+
+        Commands::Fuzzy {
+            query,
+            limit,
+            files,
+            typos,
+            threads,
+            json,
+        } => {
+            let t0 = Instant::now();
+            let idx = MmapIndex::open(&index_path)
+                .map_err(|e| format!("open {}: {e}", index_path.display()))?;
+            let hits = fuzzy_search(&idx, &query, limit, files, typos, threads);
+            let elapsed_us = t0.elapsed().as_micros();
+            if json {
+                print!("{{\"query_us\":{elapsed_us},\"hits\":[");
+                for (i, h) in hits.iter().enumerate() {
+                    let full = idx.full_path(h.node).display().to_string();
+                    if i > 0 {
+                        print!(",");
+                    }
+                    print!(
+                        "{{\"path\":{},\"score\":{}}}",
+                        json_escape(&full),
+                        h.score
+                    );
+                }
+                println!("]}}");
+            } else {
+                for h in hits {
+                    println!("{:>6}  {}", h.score, idx.full_path(h.node).display());
+                }
+                eprintln!("(fuzzy search served from mmap in {elapsed_us} µs)");
+            }
+        }
+
+        Commands::Diff {
+            old_index,
+            new_index,
+            min_delta,
+            depth,
+            limit,
+            apparent,
+            json,
+        } => {
+            let min_abs = parse_size(&min_delta)?;
+            let new_p = new_index.unwrap_or_else(|| index_path.clone());
+            let old_p = old_index.unwrap_or_else(|| prev_path_for(&new_p));
+            let old_idx = MmapIndex::open(&old_p)
+                .map_err(|e| format!("open old snapshot {}: {e}", old_p.display()))?;
+            let new_idx = MmapIndex::open(&new_p)
+                .map_err(|e| format!("open new snapshot {}: {e}", new_p.display()))?;
+            let rep = diff_indexes(&old_idx, &new_idx, min_abs, limit, depth, apparent);
+
+            if json {
+                print!(
+                    "{{\"old_root\":{},\"new_root\":{},\"old_built_at\":{},\"new_built_at\":{},\"total_old_bytes\":{},\"total_new_bytes\":{},\"total_delta_bytes\":{},\"duration_us\":{},\"grew\":[",
+                    json_escape(&rep.old_root),
+                    json_escape(&rep.new_root),
+                    rep.old_built_at,
+                    rep.new_built_at,
+                    rep.total_old_bytes,
+                    rep.total_new_bytes,
+                    rep.total_delta_bytes,
+                    rep.duration_us
+                );
+                for (i, e) in rep.top_grew.iter().enumerate() {
+                    if i > 0 {
+                        print!(",");
+                    }
+                    print!(
+                        "{{\"path\":{},\"old_bytes\":{},\"new_bytes\":{},\"delta_bytes\":{},\"delta_files\":{}}}",
+                        json_escape(&e.path),
+                        e.old_bytes,
+                        e.new_bytes,
+                        e.delta_bytes,
+                        e.delta_files
+                    );
+                }
+                print!("],\"shrank\":[");
+                for (i, e) in rep.top_shrank.iter().enumerate() {
+                    if i > 0 {
+                        print!(",");
+                    }
+                    print!(
+                        "{{\"path\":{},\"old_bytes\":{},\"new_bytes\":{},\"delta_bytes\":{},\"delta_files\":{}}}",
+                        json_escape(&e.path),
+                        e.old_bytes,
+                        e.new_bytes,
+                        e.delta_bytes,
+                        e.delta_files
+                    );
+                }
+                println!("]}}");
+            } else {
                 println!(
-                    "{:>10}  {}{suffix}",
-                    format_bytes(val),
-                    idx.full_path(r).display()
+                    "Snapshot diff: {} -> {} (net {} | {} -> {})",
+                    old_p.display(),
+                    new_p.display(),
+                    format_signed_bytes(rep.total_delta_bytes),
+                    format_bytes(rep.total_old_bytes),
+                    format_bytes(rep.total_new_bytes)
+                );
+                if !rep.top_grew.is_empty() {
+                    println!("\nTOP GREW:");
+                    println!("{:>12}  {:>10} -> {:>10}  {:>9}  PATH", "DELTA", "OLD", "NEW", "DFILES");
+                    for e in &rep.top_grew {
+                        println!(
+                            "{:>12}  {:>10} -> {:>10}  {:+9}  {}/",
+                            format_signed_bytes(e.delta_bytes),
+                            format_bytes(e.old_bytes),
+                            format_bytes(e.new_bytes),
+                            e.delta_files,
+                            e.path
+                        );
+                    }
+                }
+                if !rep.top_shrank.is_empty() {
+                    println!("\nTOP SHRANK:");
+                    println!("{:>12}  {:>10} -> {:>10}  {:>9}  PATH", "DELTA", "OLD", "NEW", "DFILES");
+                    for e in &rep.top_shrank {
+                        println!(
+                            "{:>12}  {:>10} -> {:>10}  {:+9}  {}/",
+                            format_signed_bytes(e.delta_bytes),
+                            format_bytes(e.old_bytes),
+                            format_bytes(e.new_bytes),
+                            e.delta_files,
+                            e.path
+                        );
+                    }
+                }
+                eprintln!("(diff computed from mmap in {} µs)", rep.duration_us);
+            }
+        }
+
+        Commands::Reclaim {
+            path,
+            threads,
+            json,
+        } => {
+            let idx = MmapIndex::open(&index_path)
+                .map_err(|e| format!("open {}: {e}", index_path.display()))?;
+            let target = resolve_target(&idx, path.as_deref())?;
+            let n_threads = threads.unwrap_or_else(|| ScanOptions::default().threads);
+            let rep = true_reclaimable(&idx, target, n_threads)
+                .map_err(|e| format!("reclaim failed: {e}"))?;
+            let pstr = rep.path.display().to_string();
+            if json {
+                println!(
+                    "{{\"path\":{},\"total_alloc_bytes\":{},\"unique_reclaimable_alloc_bytes\":{},\"shared_outside_alloc_bytes\":{},\"total_apparent_bytes\":{},\"unique_reclaimable_apparent_bytes\":{},\"unique_files\":{},\"shared_outside_files\":{},\"duration_us\":{}}}",
+                    json_escape(&pstr),
+                    rep.total_alloc_bytes,
+                    rep.unique_reclaimable_alloc_bytes,
+                    rep.shared_outside_alloc_bytes,
+                    rep.total_apparent_bytes,
+                    rep.unique_reclaimable_apparent_bytes,
+                    rep.unique_files,
+                    rep.shared_outside_files,
+                    rep.duration_us
+                );
+            } else {
+                println!("Path:                  {pstr}");
+                println!(
+                    "Subtree total:         {} allocated ({} apparent)",
+                    format_bytes(rep.total_alloc_bytes),
+                    format_bytes(rep.total_apparent_bytes)
+                );
+                println!(
+                    "True space freed:      {} ({} unique files)",
+                    format_bytes(rep.unique_reclaimable_alloc_bytes),
+                    rep.unique_files
+                );
+                println!(
+                    "Shared outside target: {} ({} hardlinked files NOT freed)",
+                    format_bytes(rep.shared_outside_alloc_bytes),
+                    rep.shared_outside_files
+                );
+                eprintln!("(reclaim computed from mmap in {} µs)", rep.duration_us);
+            }
+        }
+
+        Commands::Stale {
+            path,
+            days,
+            min_size,
+            limit,
+            apparent,
+            json,
+        } => {
+            let min_bytes = parse_size(&min_size)?;
+            let idx = MmapIndex::open(&index_path)
+                .map_err(|e| format!("open {}: {e}", index_path.display()))?;
+            let start = resolve_target(&idx, path.as_deref())?;
+            let rep = find_stale_folders(&idx, start, days, min_bytes, limit, apparent)
+                .map_err(|e| format!("stale scan failed: {e}"))?;
+            if json {
+                print!(
+                    "{{\"root\":{},\"cutoff_days\":{},\"duration_us\":{},\"folders\":[",
+                    json_escape(&rep.root.display().to_string()),
+                    rep.cutoff_days,
+                    rep.duration_us
+                );
+                for (i, f) in rep.folders.iter().enumerate() {
+                    if i > 0 {
+                        print!(",");
+                    }
+                    print!(
+                        "{{\"path\":{},\"alloc_bytes\":{},\"apparent_bytes\":{},\"files\":{},\"last_mtime_unix\":{},\"age_days\":{:.1}}}",
+                        json_escape(&f.path.display().to_string()),
+                        f.alloc_bytes,
+                        f.apparent_bytes,
+                        f.subtree_files,
+                        f.last_mtime_unix,
+                        f.age_days
+                    );
+                }
+                println!("]}}");
+            } else {
+                println!(
+                    "{:>10}  {:>7}  {:>9}  PATH (untouched >= {}d)",
+                    if apparent { "APPARENT" } else { "ALLOCATED" },
+                    "AGE",
+                    "FILES",
+                    days
+                );
+                for f in &rep.folders {
+                    let val = if apparent { f.apparent_bytes } else { f.alloc_bytes };
+                    println!(
+                        "{:>10}  {:5.0}d  {:>9}  {}/",
+                        format_bytes(val),
+                        f.age_days,
+                        f.subtree_files,
+                        f.path.display()
+                    );
+                }
+                eprintln!("(stale query computed from mmap in {} µs)", rep.duration_us);
+            }
+        }
+
+        Commands::GitStatus {
+            repo,
+            threads,
+            no_untracked,
+            json,
+        } => {
+            let n_threads = threads.unwrap_or_else(|| ScanOptions::default().threads);
+            let rep = git_status(&repo, n_threads, !no_untracked)
+                .map_err(|e| format!("git-status failed: {e}"))?;
+            if json {
+                print!(
+                    "{{\"repo\":{},\"tracked\":{},\"duration_ms\":{},\"modified\":[",
+                    json_escape(&rep.repo_root.display().to_string()),
+                    rep.tracked_count,
+                    rep.duration_ms
+                );
+                for (i, p) in rep.modified.iter().enumerate() {
+                    if i > 0 {
+                        print!(",");
+                    }
+                    print!("{}", json_escape(p));
+                }
+                print!("],\"deleted\":[");
+                for (i, p) in rep.deleted.iter().enumerate() {
+                    if i > 0 {
+                        print!(",");
+                    }
+                    print!("{}", json_escape(p));
+                }
+                print!("],\"untracked\":[");
+                for (i, p) in rep.untracked.iter().enumerate() {
+                    if i > 0 {
+                        print!(",");
+                    }
+                    print!("{}", json_escape(p));
+                }
+                println!("]}}");
+            } else {
+                for p in &rep.modified {
+                    println!(" M {p}");
+                }
+                for p in &rep.deleted {
+                    println!(" D {p}");
+                }
+                for p in &rep.untracked {
+                    println!("?? {p}");
+                }
+                eprintln!(
+                    "(git-status: {} tracked, {} modified, {} deleted, {} untracked in {} ms)",
+                    rep.tracked_count,
+                    rep.modified.len(),
+                    rep.deleted.len(),
+                    rep.untracked.len(),
+                    rep.duration_ms
                 );
             }
-            eprintln!("(search served from mmap in {elapsed_us} µs)");
+        }
+
+        Commands::GrepIndex { threads } => {
+            let idx = MmapIndex::open(&index_path)
+                .map_err(|e| format!("open {}: {e}", index_path.display()))?;
+            let n_threads = threads.unwrap_or_else(|| ScanOptions::default().threads);
+            let stats = build_trigram_index(&idx, n_threads)
+                .map_err(|e| format!("grep-index failed: {e}"))?;
+            let pct = if stats.source_bytes > 0 {
+                (stats.index_bytes as f64 / stats.source_bytes as f64) * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "Built trigram index for {} in {} ms",
+                index_path.display(),
+                stats.duration_ms
+            );
+            println!(
+                "  Docs:     {} text files ({} 16-file blocks) | Source: {}",
+                stats.docs_indexed,
+                stats.blocks,
+                format_bytes(stats.source_bytes)
+            );
+            println!(
+                "  Trigrams: {} unique ({} stop-trigrams pruned) | Index: {} ({:.2}% of source)",
+                stats.unique_trigrams,
+                stats.dropped_stop_trigrams,
+                format_bytes(stats.index_bytes),
+                pct
+            );
+        }
+
+        Commands::Grep {
+            pattern,
+            ignore_case,
+            limit,
+            threads,
+            json,
+        } => {
+            let idx = MmapIndex::open(&index_path)
+                .map_err(|e| format!("open {}: {e}", index_path.display()))?;
+            let n_threads = threads.unwrap_or_else(|| ScanOptions::default().threads);
+            let rep = grep_index(&idx, &pattern, ignore_case, limit, n_threads)
+                .map_err(|e| format!("grep failed: {e}"))?;
+            if json {
+                print!(
+                    "{{\"used_trigram_index\":{},\"candidate_files\":{},\"total_indexed_files\":{},\"duration_us\":{},\"matches\":[",
+                    rep.used_trigram_index,
+                    rep.candidate_files,
+                    rep.total_indexed_files,
+                    rep.duration_us
+                );
+                for (i, m) in rep.matches.iter().enumerate() {
+                    if i > 0 {
+                        print!(",");
+                    }
+                    print!(
+                        "{{\"path\":{},\"line\":{},\"text\":{}}}",
+                        json_escape(&m.path.display().to_string()),
+                        m.line_num,
+                        json_escape(&m.line)
+                    );
+                }
+                println!("]}}");
+            } else {
+                for m in &rep.matches {
+                    println!("{}:{}:{}", m.path.display(), m.line_num, m.line);
+                }
+                eprintln!(
+                    "(grep: {} matches across {}/{} candidate files [trigram={}] in {} µs)",
+                    rep.matches.len(),
+                    rep.candidate_files,
+                    rep.total_indexed_files,
+                    rep.used_trigram_index,
+                    rep.duration_us
+                );
+            }
         }
 
         Commands::Info => {
@@ -445,6 +1053,10 @@ fn run() -> Result<(), String> {
             println!("Built at unix:  {}", h.built_at_unix);
             println!("Journal cursor: {}", idx.effective_last_event_id());
             println!("Last scan ms:   {}", h.scan_duration_ms);
+            println!(
+                "Fuzzy bitmask:  {}",
+                if idx.fmasks().is_some() { "present (.fmask)" } else { "absent" }
+            );
             if let Some(ov) = idx.overlay() {
                 println!(
                     "Delta overlay:  ACTIVE ({} patched dirs, {} overlay nodes, {} tombstones)",
@@ -487,12 +1099,18 @@ fn run() -> Result<(), String> {
             let rec_us = r0.elapsed().as_micros();
 
             let f0 = Instant::now();
-            let _hits = idx.find(".rs", NodeRef::Base(0), 0, 20, false, false);
+            let _hits = idx.find_with_threads(".rs", NodeRef::Base(0), 0, 20, false, false, Some(opts.threads));
             let find_us = f0.elapsed().as_micros();
+
+            let fz0 = Instant::now();
+            let _fhits = fuzzy_search(&idx, "main.rs", 20, true, None, Some(opts.threads));
+            let fuzzy_us = fz0.elapsed().as_micros();
 
             let _ = std::fs::remove_file(&tmp);
             let _ = std::fs::remove_file(sq::format::meta_path_for(&tmp));
+            let _ = std::fs::remove_file(sq::format::fmask_path_for(&tmp));
             let _ = std::fs::remove_file(sq::format::delta_path_for(&tmp));
+            let _ = std::fs::remove_file(sq::format::prev_path_for(&tmp));
 
             let rate = if scan.duration_ms > 0 {
                 (summary.node_count as f64 / (scan.duration_ms as f64 / 1000.0)) as u64
@@ -520,6 +1138,7 @@ fn run() -> Result<(), String> {
             println!("  mmap + top 20:   {} µs", top_us);
             println!("  parallel top -r: {} µs", rec_us);
             println!("  parallel find:   {} µs", find_us);
+            println!("  parallel fuzzy:  {} µs", fuzzy_us);
         }
     }
 

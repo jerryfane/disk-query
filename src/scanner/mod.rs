@@ -11,6 +11,7 @@ use rustc_hash::FxHashSet;
 use crate::format::{
     FLAG_HARDLINK_DEDUP, FLAG_READ_ERROR, KIND_DIR, KIND_FILE, KIND_OTHER, KIND_SYMLINK,
 };
+use crate::git::GitIgnoreRules;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -37,6 +38,12 @@ pub struct ScanOptions {
     pub threads: usize,
     pub exclude_paths: Vec<PathBuf>,
     pub skip_virtual_fs: bool,
+    /// Strict private-folder skip list ON by default (`.ssh`, `.gnupg`, `.aws`, `.kube`,
+    /// `Keychains`, `1Password`, `Messages`, `Mail`, `Cookies`, etc.) so sensitive folder
+    /// names never enter the index and non-root scans avoid macOS TCC prompts.
+    pub skip_private: bool,
+    /// Optional `.gitignore`-style global exclude rules (e.g., `~/.config/sq/ignore` or `--exclude-file`).
+    pub ignore_rules: Option<Arc<GitIgnoreRules>>,
 }
 
 impl Default for ScanOptions {
@@ -55,8 +62,43 @@ impl Default for ScanOptions {
             threads,
             exclude_paths: Vec::new(),
             skip_virtual_fs: true,
+            skip_private: true,
+            ignore_rules: load_default_sq_ignore(),
         }
     }
+}
+
+/// Automatically load `~/.config/sq/ignore` (`.gitignore` syntax) if present.
+pub fn load_default_sq_ignore() -> Option<Arc<GitIgnoreRules>> {
+    let home = std::env::var_os("HOME")?;
+    let p = PathBuf::from(home).join(".config/sq/ignore");
+    if !p.is_file() {
+        return None;
+    }
+    let mut r = GitIgnoreRules::default();
+    r.add_file(&p);
+    Some(Arc::new(r))
+}
+
+/// Strict default private-folder skip list checked *before* `openat()` so sensitive paths
+/// are never entered or recorded in `.sqi`.
+#[inline]
+pub fn is_private_dir_name(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b".ssh"
+            | b".gnupg"
+            | b".aws"
+            | b".kube"
+            | b".1password"
+            | b".password-store"
+            | b"Keychains"
+            | b"1Password"
+            | b"Bitwarden"
+            | b"Cookies"
+            | b"Messages"
+            | b"Mail"
+    )
 }
 
 /// Compact scan-time node stored in per-thread local slabs (zero global mutex contention).
@@ -342,6 +384,14 @@ fn walk_open_fd(
                             },
                         );
                     } else if kind == KIND_DIR {
+                        if ctx.opts.skip_private && is_private_dir_name(name) {
+                            return;
+                        }
+                        if let Some(ref rules) = ctx.opts.ignore_rules {
+                            if rules.is_ignored(name, name, true) {
+                                return;
+                            }
+                        }
                         // Only check path skip rules when scanning `/` or explicit `--exclude` is set
                         if has_exclusions {
                             ctx.path_buf.truncate(base_path_len);
@@ -445,6 +495,14 @@ fn walk_open_fd(
                             },
                         );
                     } else if kind == KIND_DIR {
+                        if ctx.opts.skip_private && is_private_dir_name(name) {
+                            return;
+                        }
+                        if let Some(ref rules) = ctx.opts.ignore_rules {
+                            if rules.is_ignored(name, name, true) {
+                                return;
+                            }
+                        }
                         if has_exclusions {
                             ctx.path_buf.truncate(base_path_len);
                             if base_path_len > 1 {

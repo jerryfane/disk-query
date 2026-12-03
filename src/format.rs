@@ -163,6 +163,24 @@ pub fn delta_path_for(index_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+pub fn fmask_path_for(index_path: &Path) -> PathBuf {
+    let mut os = index_path.as_os_str().to_os_string();
+    os.push(".fmask");
+    PathBuf::from(os)
+}
+
+pub fn trigram_path_for(index_path: &Path) -> PathBuf {
+    let mut os = index_path.as_os_str().to_os_string();
+    os.push(".trigram");
+    PathBuf::from(os)
+}
+
+pub fn prev_path_for(index_path: &Path) -> PathBuf {
+    let mut os = index_path.as_os_str().to_os_string();
+    os.push(".prev");
+    PathBuf::from(os)
+}
+
 #[inline]
 pub const fn align_up_64(n: u64) -> u64 {
     (n + 63) & !63
