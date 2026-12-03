@@ -1,6 +1,6 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -35,6 +35,14 @@ pub fn unpack_ref(r: u64) -> (usize, usize) {
     ((r >> 32) as usize, (r & 0xFFFF_FFFF) as usize)
 }
 
+/// Zero-contention live progress counters updated once per scanned directory (relaxed atomics).
+#[derive(Debug, Default)]
+pub struct ScanProgress {
+    pub files: AtomicU64,
+    pub dirs: AtomicU64,
+    pub bytes: AtomicU64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
     pub one_file_system: bool,
@@ -47,6 +55,8 @@ pub struct ScanOptions {
     pub skip_private: bool,
     /// Optional `.gitignore`-style global exclude rules (e.g., `~/.config/dq/ignore` or `--exclude-file`).
     pub ignore_rules: Option<Arc<GitIgnoreRules>>,
+    /// Optional live progress counters for terminal spinner/progress bar display.
+    pub progress: Option<Arc<ScanProgress>>,
 }
 
 impl Default for ScanOptions {
@@ -67,6 +77,7 @@ impl Default for ScanOptions {
             skip_virtual_fs: true,
             skip_private: true,
             ignore_rules: load_default_sq_ignore(),
+            progress: None,
         }
     }
 }
@@ -355,6 +366,9 @@ fn walk_open_fd(
     let sub_start = ctx.dir_stack.len();
     let base_path_len = ctx.path_buf.len();
     let has_exclusions = ctx.root_is_slash || !ctx.opts.exclude_paths.is_empty();
+    let mut dir_files = 0u64;
+    let mut dir_dirs = 0u64;
+    let mut dir_bytes = 0u64;
 
     let res = {
         #[cfg(target_os = "macos")]
@@ -380,6 +394,8 @@ fn walk_open_fd(
                                 self_size = 0;
                             }
                         }
+                        dir_files += 1;
+                        dir_bytes = dir_bytes.saturating_add(self_alloc);
                         ctx.slab.push_node(
                             name,
                             RawNode {
@@ -424,6 +440,7 @@ fn walk_open_fd(
                             return;
                         }
                         let name_off = ctx.slab.names.len();
+                        dir_dirs += 1;
                         let local_idx = ctx.slab.push_node(
                             name,
                             RawNode {
@@ -494,6 +511,8 @@ fn walk_open_fd(
                                 self_size = 0;
                             }
                         }
+                        dir_files += 1;
+                        dir_bytes = dir_bytes.saturating_add(self_alloc);
                         ctx.slab.push_node(
                             name,
                             RawNode {
@@ -530,6 +549,7 @@ fn walk_open_fd(
                             }
                         }
                         let name_off = ctx.slab.names.len();
+                        dir_dirs += 1;
                         let local_idx = ctx.slab.push_node(
                             name,
                             RawNode {
@@ -573,6 +593,17 @@ fn walk_open_fd(
     };
 
     let sub_end = ctx.dir_stack.len();
+    if let Some(ref prog) = ctx.opts.progress {
+        if dir_files > 0 {
+            prog.files.fetch_add(dir_files, Ordering::Relaxed);
+        }
+        if dir_dirs > 0 {
+            prog.dirs.fetch_add(dir_dirs, Ordering::Relaxed);
+        }
+        if dir_bytes > 0 {
+            prog.bytes.fetch_add(dir_bytes, Ordering::Relaxed);
+        }
+    }
     if res.is_err() {
         ctx.dir_stack.truncate(sub_start);
         ctx.read_errors.fetch_add(1, Ordering::Relaxed);

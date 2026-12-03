@@ -1,7 +1,10 @@
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 
@@ -16,7 +19,7 @@ use dq::format::{format_bytes, parse_size, prev_path_for};
 use dq::fuzzy::fuzzy_search;
 use dq::git::{git_status, scan_git_tree};
 use dq::index::MmapIndex;
-use dq::scanner::{scan_tree, ScanOptions};
+use dq::scanner::{scan_tree, ScanOptions, ScanProgress};
 use dq::trigram::{build_trigram_index, grep_index};
 use dq::updater::compact_index;
 use dq::watch::{current_journal_cursor, run_watch_daemon, update_once};
@@ -377,6 +380,159 @@ fn format_signed_bytes(delta: i128) -> String {
     }
 }
 
+fn format_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        let rem = s.len() - i;
+        if i > 0 && rem % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_rate(per_sec: f64) -> String {
+    if per_sec >= 1_000_000.0 {
+        format!("{:.2}M/s", per_sec / 1_000_000.0)
+    } else if per_sec >= 1_000.0 {
+        format!("{:.0}k/s", per_sec / 1_000.0)
+    } else {
+        format!("{:.0}/s", per_sec)
+    }
+}
+
+/// Live stderr spinner (plus estimated progress bar when re-scanning an existing index).
+/// Automatically disables itself when stderr is not a TTY and clears the line on drop.
+struct ScanSpinner {
+    phase: Arc<AtomicU8>, // 0 = scanning, 1 = writing index, 2 = stop
+    total_nodes_final: Arc<AtomicU64>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ScanSpinner {
+    fn start(
+        label: String,
+        progress: Option<Arc<ScanProgress>>,
+        expected_nodes: Option<u64>,
+    ) -> Self {
+        let is_tty = unsafe { libc::isatty(libc::STDERR_FILENO) != 0 };
+        let phase = Arc::new(AtomicU8::new(0));
+        let total_nodes_final = Arc::new(AtomicU64::new(0));
+        if !is_tty {
+            return Self {
+                phase,
+                total_nodes_final,
+                handle: None,
+            };
+        }
+
+        let p_phase = Arc::clone(&phase);
+        let p_total = Arc::clone(&total_nodes_final);
+        let handle = std::thread::spawn(move || {
+            const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let t0 = Instant::now();
+            let mut tick = 0usize;
+            let mut drew = false;
+
+            while p_phase.load(Ordering::Relaxed) < 2 {
+                let elapsed = t0.elapsed().as_secs_f64();
+                let ph = p_phase.load(Ordering::Relaxed);
+                let spin = FRAMES[tick % FRAMES.len()];
+                tick += 1;
+
+                // Wait 120ms before first draw so ultra-fast 10ms scans don't flicker
+                if elapsed >= 0.12 {
+                    drew = true;
+                    let mut stderr = std::io::stderr().lock();
+                    if ph == 0 {
+                        if let Some(ref prog) = progress {
+                            let files = prog.files.load(Ordering::Relaxed);
+                            let dirs = prog.dirs.load(Ordering::Relaxed);
+                            let bytes = prog.bytes.load(Ordering::Relaxed);
+                            let nodes = files + dirs;
+                            let rate = if elapsed > 0.05 { nodes as f64 / elapsed } else { 0.0 };
+                            if let Some(exp) = expected_nodes.filter(|&e| e > 100) {
+                                let pct = ((nodes as f64 / exp as f64) * 100.0).min(99.0);
+                                let filled = ((pct / 100.0) * 18.0).round() as usize;
+                                let bar: String = "█".repeat(filled) + &"░".repeat(18 - filled);
+                                let _ = write!(
+                                    stderr,
+                                    "\r\x1b[2K{spin} Scanning {label}  [{bar}] {:>2.0}%  {} nodes · {} · {} · {:.1}s",
+                                    pct,
+                                    format_count(nodes),
+                                    format_bytes(bytes),
+                                    format_rate(rate),
+                                    elapsed
+                                );
+                            } else {
+                                let _ = write!(
+                                    stderr,
+                                    "\r\x1b[2K{spin} Scanning {label}  {} nodes ({} files, {} dirs) · {} · {} · {:.1}s",
+                                    format_count(nodes),
+                                    format_count(files),
+                                    format_count(dirs),
+                                    format_bytes(bytes),
+                                    format_rate(rate),
+                                    elapsed
+                                );
+                            }
+                        } else {
+                            let _ = write!(stderr, "\r\x1b[2K{spin} Scanning {label} · {:.1}s", elapsed);
+                        }
+                    } else {
+                        let tot = p_total.load(Ordering::Relaxed);
+                        let _ = write!(
+                            stderr,
+                            "\r\x1b[2K{spin} Writing index ({} nodes) · {:.1}s",
+                            format_count(tot),
+                            elapsed
+                        );
+                    }
+                    let _ = stderr.flush();
+                }
+
+                std::thread::sleep(Duration::from_millis(80));
+            }
+
+            if drew {
+                let mut stderr = std::io::stderr().lock();
+                let _ = write!(stderr, "\r\x1b[2K");
+                let _ = stderr.flush();
+            }
+        });
+
+        Self {
+            phase,
+            total_nodes_final,
+            handle: Some(handle),
+        }
+    }
+
+    fn set_indexing(&self, total_nodes: u64) {
+        self.total_nodes_final.store(total_nodes, Ordering::Relaxed);
+        self.phase.store(1, Ordering::Relaxed);
+    }
+
+    fn finish(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.phase.store(2, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ScanSpinner {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
     let index_path = expand_index_path(&cli.index);
@@ -413,12 +569,43 @@ fn run() -> Result<(), String> {
 
             let total_start = Instant::now();
             let cursor = current_journal_cursor();
+
+            // If re-scanning the same root into an existing index, use previous node_count
+            // to show an estimated progress bar alongside the live spinner!
+            let canonical_hint = root.canonicalize().unwrap_or_else(|_| root.clone());
+            let expected_nodes = if !git {
+                MmapIndex::open(&index_path).ok().and_then(|prev| {
+                    let prev_root = Path::new(std::ffi::OsStr::from_bytes(prev.root_path_bytes()));
+                    if prev_root == canonical_hint {
+                        Some(prev.header().node_count)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+
+            let progress = if !git {
+                let p = Arc::new(ScanProgress::default());
+                opts.progress = Some(Arc::clone(&p));
+                Some(p)
+            } else {
+                None
+            };
+            let spinner = ScanSpinner::start(
+                canonical_hint.display().to_string(),
+                progress,
+                expected_nodes,
+            );
+
             let scan = if git {
                 scan_git_tree(&root, opts.threads, tracked_only)
                     .map_err(|e| format!("git scan failed: {e}"))?
             } else {
                 scan_tree(&root, &opts).map_err(|e| format!("scan failed: {e}"))?
             };
+            spinner.set_indexing(scan.total_nodes as u64);
             let build_start = Instant::now();
             let summary = build_and_write_index(&scan, &index_path, cursor)
                 .map_err(|e| format!("write index failed: {e}"))?;
@@ -426,6 +613,7 @@ fn run() -> Result<(), String> {
             if let Ok(live_idx) = MmapIndex::open(&index_path) {
                 let _ = append_history_snapshot(&live_idx, HISTORY_MIN_DIR_BYTES);
             }
+            spinner.finish();
             let build_ms = build_start.elapsed().as_millis();
             let total_ms = total_start.elapsed().as_millis();
             let rate = if scan.duration_ms > 0 {
