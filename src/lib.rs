@@ -6,6 +6,8 @@ pub mod fuzzy;
 pub mod git;
 pub mod index;
 pub mod scanner;
+pub mod service;
+pub mod store;
 pub mod trigram;
 pub mod updater;
 pub mod watch;

@@ -20,8 +20,13 @@ use dq::fuzzy::fuzzy_search;
 use dq::git::{git_status, scan_git_tree};
 use dq::index::MmapIndex;
 use dq::scanner::{scan_tree, ScanOptions, ScanProgress};
+use dq::service::{install_service, service_status, uninstall_service};
+use dq::store::{
+    discover_indexes, plan_disk_scan, remove_index_and_sidecars, repo_index_path_for,
+    resolve_index_for_query, tree_index_path_for, ScanPlan,
+};
 use dq::trigram::{build_trigram_index, grep_index};
-use dq::updater::compact_index;
+use dq::updater::{apply_delta_update, compact_index, DirtyEvent};
 use dq::watch::{current_journal_cursor, run_watch_daemon, update_once};
 
 #[derive(Parser)]
@@ -31,12 +36,31 @@ use dq::watch::{current_journal_cursor, run_watch_daemon, update_once};
     about = "Disk Query (dq) — fast full-disk & Git file tree indexer with instant queries, fuzzy search, content grep, and snapshot diffs"
 )]
 struct Cli {
-    /// Path to the binary index file (.dqi)
-    #[arg(short = 'i', long = "index", global = true, default_value = "~/.cache/dq/disk.dqi")]
-    index: String,
+    /// Explicit path to a binary index file (.dqi); auto-selected from ~/.cache/dq/ when omitted
+    #[arg(short = 'i', long = "index", global = true)]
+    index: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Install and start background live watcher (macOS launchd LaunchAgent / Linux systemd)
+    Install {
+        /// Root directory to keep live (defaults to home directory)
+        root: Option<PathBuf>,
+        /// Flush interval in seconds
+        #[arg(long, default_value_t = 30)]
+        interval: u64,
+        /// Optional Linux ZFS dataset name for zfs diff updates
+        #[arg(long)]
+        zfs_dataset: Option<String>,
+    },
+    /// Stop and remove the background live watcher service
+    Uninstall,
+    /// Show background watcher installation and runtime status
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -67,6 +91,9 @@ enum Commands {
         /// With --git: index only tracked files straight from .git/index (zero directory walks)
         #[arg(long)]
         tracked_only: bool,
+        /// Force a standalone index instead of splicing into an existing covering parent index
+        #[arg(long)]
+        standalone: bool,
         /// Do not skip virtual/auxiliary filesystems (/proc, /sys, /dev, /System/Volumes)
         #[arg(long)]
         no_skip_virtual: bool,
@@ -340,6 +367,19 @@ enum Commands {
     /// Show index & delta overlay metadata
     Info,
 
+    /// List all cached tree & Git repo indexes in ~/.cache/dq/
+    Indexes {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Manage always-live background watcher service (macOS launchd / Linux systemd)
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+
     /// Benchmark scan speed, parallel recursive top, parallel SIMD find, and fuzzy search
     Bench {
         /// Directory to benchmark
@@ -535,7 +575,7 @@ impl Drop for ScanSpinner {
 
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
-    let index_path = expand_index_path(&cli.index);
+    let explicit_index = cli.index.as_deref().map(expand_index_path);
 
     match cli.command {
         Commands::Scan {
@@ -547,6 +587,7 @@ fn run() -> Result<(), String> {
             include_private,
             git,
             tracked_only,
+            standalone,
             no_skip_virtual,
         } => {
             let mut opts = ScanOptions::default();
@@ -569,14 +610,78 @@ fn run() -> Result<(), String> {
 
             let total_start = Instant::now();
             let cursor = current_journal_cursor();
+            let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+
+            // Unified routing when `-i` is omitted:
+            // - `--git` -> isolated `~/.cache/dq/repos/<slug>-<hash>.dqi` (never touches disk trees!)
+            // - `--standalone` -> dedicated `~/.cache/dq/trees/<slug>-<hash>.dqi`
+            // - default -> smart ScanPlan: splice subfolder in place / refresh same root / subsume narrower / new disjoint root
+            let (index_path, subsumed_children) = if let Some(p) = explicit_index {
+                (p, Vec::new())
+            } else if git {
+                (repo_index_path_for(&canonical_root), Vec::new())
+            } else if standalone {
+                (tree_index_path_for(&canonical_root), Vec::new())
+            } else {
+                match plan_disk_scan(&canonical_root) {
+                    ScanPlan::SpliceSubtree {
+                        existing_index,
+                        existing_root,
+                        target_subpath,
+                    } => {
+                        let progress = Arc::new(ScanProgress::default());
+                        opts.progress = Some(Arc::clone(&progress));
+                        let spinner = ScanSpinner::start(
+                            format!("{} (refreshing inside {})", target_subpath.display(), existing_root.display()),
+                            Some(progress),
+                            None,
+                        );
+                        let stats = apply_delta_update(
+                            &existing_index,
+                            &[DirtyEvent {
+                                path: target_subpath.clone(),
+                                rescan_subtree: true,
+                            }],
+                            &opts,
+                            cursor,
+                        )
+                        .map_err(|e| format!("subtree refresh failed: {e}"))?;
+                        if let Ok(live_idx) = MmapIndex::open(&existing_index) {
+                            let _ = append_history_snapshot(&live_idx, HISTORY_MIN_DIR_BYTES);
+                        }
+                        spinner.finish();
+                        println!(
+                            "Refreshed subtree {} inside {} ({})",
+                            target_subpath.display(),
+                            existing_root.display(),
+                            existing_index.display()
+                        );
+                        println!(
+                            "  Updated:  +{} -{} ~{} entries | delta {} | {} ms{}",
+                            stats.entries_added,
+                            stats.entries_removed,
+                            stats.entries_modified,
+                            format_bytes(stats.delta_bytes),
+                            stats.duration_ms,
+                            if stats.compacted { " (auto-compacted)" } else { "" }
+                        );
+                        return Ok(());
+                    }
+                    ScanPlan::ReplaceSameRoot { index_path } => (index_path, Vec::new()),
+                    ScanPlan::SubsumeChildren {
+                        new_index_path,
+                        subsumed,
+                    } => (new_index_path, subsumed),
+                    ScanPlan::NewRoot { index_path } => (index_path, Vec::new()),
+                }
+            };
 
             // If re-scanning the same root into an existing index, use previous node_count
             // to show an estimated progress bar alongside the live spinner!
-            let canonical_hint = root.canonicalize().unwrap_or_else(|_| root.clone());
             let expected_nodes = if !git {
                 MmapIndex::open(&index_path).ok().and_then(|prev| {
                     let prev_root = Path::new(std::ffi::OsStr::from_bytes(prev.root_path_bytes()));
-                    if prev_root == canonical_hint {
+                    if prev_root == canonical_root {
                         Some(prev.header().node_count)
                     } else {
                         None
@@ -594,7 +699,7 @@ fn run() -> Result<(), String> {
                 None
             };
             let spinner = ScanSpinner::start(
-                canonical_hint.display().to_string(),
+                canonical_root.display().to_string(),
                 progress,
                 expected_nodes,
             );
@@ -612,6 +717,12 @@ fn run() -> Result<(), String> {
             // Append compact dir-only snapshot (< 1 MiB) to rolling `.history` for `dq diff --since 24h/7d`
             if let Ok(live_idx) = MmapIndex::open(&index_path) {
                 let _ = append_history_snapshot(&live_idx, HISTORY_MIN_DIR_BYTES);
+            }
+            // Prune any narrower overlapping indexes now subsumed by this broader scan
+            for old in &subsumed_children {
+                if old.path != index_path {
+                    let _ = remove_index_and_sidecars(&old.path);
+                }
             }
             spinner.finish();
             let build_ms = build_start.elapsed().as_millis();
@@ -646,6 +757,12 @@ fn run() -> Result<(), String> {
                 format_bytes(summary.meta_bytes),
                 cursor
             );
+            if !subsumed_children.is_empty() {
+                println!(
+                    "  Subsumed: {} narrower index(es) replaced by this broader scan",
+                    subsumed_children.len()
+                );
+            }
         }
 
         Commands::Update {
@@ -659,7 +776,16 @@ fn run() -> Result<(), String> {
             if let Some(t) = threads {
                 opts.threads = t.max(1);
             }
-            update_once(&root, &index_path, &opts, zfs_dataset.as_deref())
+            let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+            let index_path = match explicit_index {
+                Some(p) => p,
+                None => resolve_index_for_query(None, Some(&canonical_root), false)
+                    .unwrap_or_else(|_| tree_index_path_for(&canonical_root)),
+            };
+            let effective_root = MmapIndex::open(&index_path)
+                .map(|i| i.root_path())
+                .unwrap_or(canonical_root);
+            update_once(&effective_root, &index_path, &opts, zfs_dataset.as_deref())
                 .map_err(|e| format!("update failed: {e}"))?;
             if let Ok(live_idx) = MmapIndex::open(&index_path) {
                 let _ = append_history_snapshot(&live_idx, HISTORY_MIN_DIR_BYTES);
@@ -667,6 +793,7 @@ fn run() -> Result<(), String> {
         }
 
         Commands::Compact => {
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), None, false)?;
             let t0 = Instant::now();
             let summary = compact_index(&index_path)
                 .map_err(|e| format!("compact failed: {e}"))?;
@@ -696,7 +823,17 @@ fn run() -> Result<(), String> {
             if let Some(t) = threads {
                 opts.threads = t.max(1);
             }
-            run_watch_daemon(&root, &index_path, &opts, interval, zfs_dataset.as_deref())
+            let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+            let index_path = match explicit_index {
+                Some(p) => p,
+                None => match plan_disk_scan(&canonical_root) {
+                    ScanPlan::ReplaceSameRoot { index_path } => index_path,
+                    ScanPlan::SpliceSubtree { existing_index, .. } => existing_index,
+                    ScanPlan::SubsumeChildren { new_index_path, .. } => new_index_path,
+                    ScanPlan::NewRoot { index_path } => index_path,
+                },
+            };
+            run_watch_daemon(&canonical_root, &index_path, &opts, interval, zfs_dataset.as_deref())
                 .map_err(|e| format!("watch failed: {e}"))?;
         }
 
@@ -709,6 +846,7 @@ fn run() -> Result<(), String> {
             recursive,
             json,
         } => {
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), path.as_deref(), false)?;
             let t0 = Instant::now();
             let idx = MmapIndex::open(&index_path)
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
@@ -779,6 +917,7 @@ fn run() -> Result<(), String> {
             limit,
             apparent,
         } => {
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), path.as_deref(), false)?;
             let t0 = Instant::now();
             let idx = MmapIndex::open(&index_path)
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
@@ -790,6 +929,7 @@ fn run() -> Result<(), String> {
         }
 
         Commands::Stat { path, json } => {
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), path.as_deref(), false)?;
             let t0 = Instant::now();
             let idx = MmapIndex::open(&index_path)
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
@@ -861,6 +1001,7 @@ fn run() -> Result<(), String> {
                 Some(s) => parse_size(&s)?,
                 None => 0,
             };
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), path.as_deref(), false)?;
             let t0 = Instant::now();
             let idx = MmapIndex::open(&index_path)
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
@@ -907,6 +1048,7 @@ fn run() -> Result<(), String> {
             threads,
             json,
         } => {
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), None, true)?;
             let t0 = Instant::now();
             let idx = MmapIndex::open(&index_path)
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
@@ -945,7 +1087,10 @@ fn run() -> Result<(), String> {
             json,
         } => {
             let min_abs = parse_size(&min_delta)?;
-            let new_p = new_index.unwrap_or_else(|| index_path.clone());
+            let new_p = match new_index {
+                Some(p) => p,
+                None => resolve_index_for_query(explicit_index.as_deref(), None, false)?,
+            };
             let (old_label, rep) = if let Some(since_str) = since {
                 let secs = parse_duration_secs(&since_str)?;
                 let live_idx = MmapIndex::open(&new_p)
@@ -1045,6 +1190,7 @@ fn run() -> Result<(), String> {
         }
 
         Commands::History { json } => {
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), None, false)?;
             let snaps = list_history_snapshots(&index_path)
                 .map_err(|e| format!("read history for {}: {e}", index_path.display()))?;
             let now = std::time::SystemTime::now()
@@ -1092,6 +1238,7 @@ fn run() -> Result<(), String> {
         } => {
             let since_secs = parse_duration_secs(&since)?;
             let min_bytes = parse_size(&min_size)?;
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), path.as_deref(), false)?;
             let idx = MmapIndex::open(&index_path)
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
             let start = resolve_target(&idx, path.as_deref())?;
@@ -1145,6 +1292,7 @@ fn run() -> Result<(), String> {
             threads,
             json,
         } => {
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), path.as_deref(), false)?;
             let idx = MmapIndex::open(&index_path)
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
             let target = resolve_target(&idx, path.as_deref())?;
@@ -1211,6 +1359,7 @@ fn run() -> Result<(), String> {
             json,
         } => {
             let min_bytes = parse_size(&min_size)?;
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), path.as_deref(), false)?;
             let idx = MmapIndex::open(&index_path)
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
             let start = resolve_target(&idx, path.as_deref())?;
@@ -1319,6 +1468,7 @@ fn run() -> Result<(), String> {
         }
 
         Commands::GrepIndex { threads } => {
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), None, true)?;
             let idx = MmapIndex::open(&index_path)
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
             let n_threads = threads.unwrap_or_else(|| ScanOptions::default().threads);
@@ -1356,6 +1506,7 @@ fn run() -> Result<(), String> {
             threads,
             json,
         } => {
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), None, true)?;
             let idx = MmapIndex::open(&index_path)
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
             let n_threads = threads.unwrap_or_else(|| ScanOptions::default().threads);
@@ -1397,6 +1548,7 @@ fn run() -> Result<(), String> {
         }
 
         Commands::Info => {
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), None, false)?;
             let idx = MmapIndex::open(&index_path)
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
             let h = idx.header();
@@ -1427,6 +1579,90 @@ fn run() -> Result<(), String> {
                 println!("Delta overlay:  none (clean)");
             }
         }
+
+        Commands::Indexes { json } => {
+            let all = discover_indexes(true);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if json {
+                print!("{{\"indexes\":[");
+                for (i, e) in all.iter().enumerate() {
+                    if i > 0 {
+                        print!(",");
+                    }
+                    print!(
+                        "{{\"kind\":{},\"root\":{},\"path\":{},\"node_count\":{},\"index_bytes\":{},\"built_at_unix\":{}}}",
+                        json_escape(if e.is_repo { "repo" } else { "tree" }),
+                        json_escape(&e.root.display().to_string()),
+                        json_escape(&e.path.display().to_string()),
+                        e.node_count,
+                        e.size_bytes,
+                        e.built_at_unix
+                    );
+                }
+                println!("]}}");
+            } else if all.is_empty() {
+                println!("No indexes found. Run `dq scan ~` to build your first index.");
+            } else {
+                println!(
+                    "{:<6}  {:>10}  {:>10}  {:>8}  ROOT",
+                    "KIND", "NODES", "INDEX", "AGE"
+                );
+                for e in &all {
+                    let age_s = (now - e.built_at_unix).max(0);
+                    let age = if age_s < 60 {
+                        format!("{age_s}s")
+                    } else if age_s < 3600 {
+                        format!("{}m", age_s / 60)
+                    } else if age_s < 86_400 {
+                        format!("{}h", age_s / 3600)
+                    } else {
+                        format!("{}d", age_s / 86_400)
+                    };
+                    println!(
+                        "{:<6}  {:>10}  {:>10}  {:>8}  {}  ({})",
+                        if e.is_repo { "repo" } else { "tree" },
+                        format_count(e.node_count),
+                        format_bytes(e.size_bytes),
+                        age,
+                        e.root.display(),
+                        e.path.display()
+                    );
+                }
+            }
+        }
+
+        Commands::Service { action } => match action {
+            ServiceAction::Install {
+                root,
+                interval,
+                zfs_dataset,
+            } => {
+                let target_root = match root {
+                    Some(p) => p,
+                    None => std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("/")),
+                };
+                let msg = install_service(
+                    &target_root,
+                    explicit_index.as_deref(),
+                    interval,
+                    zfs_dataset.as_deref(),
+                )?;
+                println!("{msg}");
+            }
+            ServiceAction::Uninstall => {
+                let msg = uninstall_service()?;
+                println!("{msg}");
+            }
+            ServiceAction::Status => {
+                let msg = service_status()?;
+                println!("{msg}");
+            }
+        },
 
         Commands::Bench {
             root,

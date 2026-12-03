@@ -175,8 +175,10 @@ pub fn apply_delta_update(
                 }
                 match found {
                     Some((anc_path, anc_ref)) => {
+                        // Single-dir diff on the highest existing ancestor discovers and grafts
+                        // ONLY the newly created child branch without rescanning the entire ancestor!
                         dir_path = anc_path;
-                        rescan_subtree = true;
+                        rescan_subtree = false;
                         anc_ref
                     }
                     None => continue,

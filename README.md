@@ -5,7 +5,8 @@ Fast full-disk & Git file tree indexer with instant queries, fuzzy search, conte
 ## Features
 
 - **Fast full-disk & Git scanning**
-  - Scans millions of files across macOS and Linux in seconds and saves a persistent index so follow-up queries run in milliseconds instead of re-walking the disk.
+  - Scans millions of files across macOS and Linux in seconds with a live progress display and saves a persistent index so follow-up queries run in milliseconds.
+  - **Smart non-overlapping indexes:** scanning a subfolder inside an already-indexed tree surgically refreshes just that folder in place (never overwriting your full-disk scan); scanning a broader parent cleanly replaces narrower indexes; external drives and `--git` repo scans stay isolated, and queries automatically pick the right index.
   - **Git-aware mode (`dq scan --git`):** indexes repositories directly from Git metadata while respecting `.gitignore` rules (including nested `.gitignore` files), with `--tracked-only` for millisecond repo snapshots.
   - **Private folders excluded by default:** skips sensitive directories (`.ssh`, `.gnupg`, `.aws`, `.kube`, `Keychains`, `1Password`, `Bitwarden`, `Messages`, `Mail`, `Cookies`, etc.) before entering them so private filenames never enter the index, and automatically loads `~/.config/dq/ignore` (opt out with `--include-private`).
 - **Instant search & Git status**
@@ -19,8 +20,8 @@ Fast full-disk & Git file tree indexer with instant queries, fuzzy search, conte
   - **Recent writes (`dq recent --since 24h` / `7d`):** find folders with the most newly written data even without prior snapshots.
   - **Stale cache detection (`dq stale --days 7`):** surface the largest untouched folders without duplicate nested-folder noise.
   - **True reclaimable space (`dq reclaim`):** calculates how much disk space deleting a folder will actually free — accounting for hardlinks shared outside the folder, APFS CoW clones, Btrfs/XFS reflinks, and active ZFS snapshots.
-- **Incremental updates (`dq update` / `dq watch` / `dq compact`)**
-  - Keeps indexes fresh in milliseconds using native filesystem change tracking on macOS and ZFS diffs on Linux, without full re-scans.
+- **Always-live incremental updates (`dq service` / `dq watch` / `dq update` / `dq compact`)**
+  - Install a lightweight background service (`dq service install ~`) on macOS (`launchd`) or Linux (`systemd`) to keep your index continuously live via native filesystem change tracking with automatic rolling history snapshots.
 
 ## Install
 
@@ -37,11 +38,16 @@ cargo build --release   # binary at ./target/release/dq
 ## Usage
 
 ```bash
-# Full disk or directory scan (default index: ~/.cache/dq/disk.dqi; auto-records rolling history)
-dq scan /
-dq scan ~/Projects --git --tracked-only    # fast Git repository scan
+# Full disk or directory scan (auto-managed in ~/.cache/dq/; scanning a subfolder splices it in place)
+dq scan ~
+dq scan ~/Projects/repo --git --tracked-only   # isolated repo index (never touches disk index)
+dq indexes                                     # list all cached tree & repo indexes
 
-# Disk usage & server-ops analytics (all support --json)
+# Keep your index live automatically in the background (macOS launchd / Linux systemd)
+dq service install ~
+dq service status
+
+# Disk usage & server-ops analytics (all support --json; auto-selects the covering index)
 dq top ~ -n 20
 dq tree ~ --depth 2 --limit 10
 dq diff --min-delta 100M --json            # what grew/shrank since last scan

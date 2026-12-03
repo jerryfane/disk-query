@@ -383,3 +383,92 @@ fn apfs_cow_clone_reclaim_accuracy() {
     assert_eq!(r3.unique_reclaimable_alloc_bytes, 128 * 1024, "partial clone should free 128 KiB, got {:?}", r3);
     assert_eq!(r3.cow_shared_alloc_bytes, 896 * 1024, "partial clone should report 896 KiB CoW-shared, got {:?}", r3);
 }
+
+#[test]
+fn unified_store_splice_subsume_disjoint_and_repo_isolation() {
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("dq-cache");
+    let root_all = tmp.path().join("fs_root");
+    let ws = root_all.join("home");
+    let sub_a = ws.join("sub_a");
+    let sub_b = ws.join("sub_b");
+    let other = root_all.join("external");
+    let repo = ws.join("myrepo");
+
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    fs::write(sub_a.join("a1.bin"), vec![1u8; 100_000]).unwrap();
+    fs::write(sub_b.join("b1.bin"), vec![2u8; 200_000]).unwrap();
+    fs::write(other.join("ext.bin"), vec![3u8; 150_000]).unwrap();
+
+    // Init git repo inside `home/myrepo`
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(repo.join("main.rs"), "fn hello_unified_store() {}\n").unwrap();
+    assert!(Command::new("git")
+        .args(["add", "main.rs"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    let bin = env!("CARGO_BIN_EXE_dq");
+    let run_dq = |args: &[&str]| -> String {
+        let out = Command::new(bin)
+            .args(args)
+            .env("DQ_CACHE_DIR", &cache)
+            .output()
+            .expect("failed to execute dq");
+        assert!(
+            out.status.success(),
+            "dq {:?} failed:\nstdout: {}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // 1. Scan `home`
+    let s1 = run_dq(&["scan", ws.to_str().unwrap()]);
+    assert!(s1.contains("Scanned "), "{s1}");
+
+    // 2. Add 300 KB inside `home/sub_a` and run `dq scan home/sub_a` -> MUST splice into `home`, NOT clobber `home`!
+    fs::write(sub_a.join("a2.bin"), vec![4u8; 300_000]).unwrap();
+    let s2 = run_dq(&["scan", sub_a.to_str().unwrap()]);
+    assert!(s2.contains("Refreshed subtree "), "expected subtree splice, got: {s2}");
+
+    // Verify `home/sub_b` is still present and `home/sub_a` reflects the new 300 KB file!
+    let stat_b = run_dq(&["stat", sub_b.to_str().unwrap(), "--json"]);
+    assert!(stat_b.contains("\"apparent_bytes\":200000"), "{stat_b}");
+    let stat_a = run_dq(&["stat", sub_a.to_str().unwrap(), "--json"]);
+    assert!(stat_a.contains("\"apparent_bytes\":400000"), "{stat_a}");
+
+    // 3. Scan disjoint `external` -> 2 non-overlapping tree indexes, auto-routed cleanly!
+    let _ = run_dq(&["scan", other.to_str().unwrap()]);
+    let idx_json = run_dq(&["indexes", "--json"]);
+    assert_eq!(idx_json.matches("\"kind\":\"tree\"").count(), 2, "{idx_json}");
+    let stat_ext = run_dq(&["stat", other.to_str().unwrap(), "--json"]);
+    assert!(stat_ext.contains("\"apparent_bytes\":150000"), "{stat_ext}");
+
+    // 4. Scan broader parent `fs_root` -> subsumes BOTH `home` and `external` into 1 unified tree index!
+    let s4 = run_dq(&["scan", root_all.to_str().unwrap()]);
+    assert!(s4.contains("Subsumed: 2 narrower index(es)"), "{s4}");
+    let idx_json2 = run_dq(&["indexes", "--json"]);
+    assert_eq!(idx_json2.matches("\"kind\":\"tree\"").count(), 1, "{idx_json2}");
+
+    // 5. `dq scan --git home/myrepo` -> isolated under `repos/`, never touches the tree index!
+    let _ = run_dq(&["scan", "--git", repo.to_str().unwrap()]);
+    let idx_json3 = run_dq(&["indexes", "--json"]);
+    assert_eq!(idx_json3.matches("\"kind\":\"tree\"").count(), 1, "{idx_json3}");
+    assert_eq!(idx_json3.matches("\"kind\":\"repo\"").count(), 1, "{idx_json3}");
+}
