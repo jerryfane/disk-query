@@ -93,9 +93,12 @@ pub fn set_worker_qos() {
     }
 }
 
-/// Optimal default thread count on macOS APFS: physical P-core count avoids XNU APFS
-/// per-volume B-tree lock thrashing across E-cores while keeping all P-cores saturated.
+/// Optimal default thread count on macOS APFS: scales up to 12 worker threads to saturate
+/// Apple Silicon multi-tier P-cores and APFS metadata queue depth without excessive VFS contention.
 pub fn default_optimal_threads() -> usize {
+    let total = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8);
     let mut pcores: i32 = 0;
     let mut sz = std::mem::size_of::<i32>();
     let name = b"hw.perflevel0.physicalcpu\0";
@@ -109,11 +112,9 @@ pub fn default_optimal_threads() -> usize {
         )
     };
     if rc == 0 && pcores >= 2 {
-        return (pcores as usize).clamp(4, 10);
+        return (pcores as usize).saturating_mul(2).min(total).clamp(4, 12);
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get().clamp(4, 8))
-        .unwrap_or(6)
+    total.clamp(4, 12)
 }
 
 /// Zero-heap-allocation, zero-memset directory open (`openat` when `parent_fd` is `Some`, else `open`).

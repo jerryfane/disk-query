@@ -270,6 +270,8 @@ struct WorkerCtx<'a> {
     num_threads: usize,
     root_dev: u64,
     root_is_slash: bool,
+    #[cfg(target_os = "linux")]
+    root_is_zfs: bool,
     opts: &'a ScanOptions,
     local_q: &'a Worker<DirTask>,
     hardlinks: &'a ShardedInodeSet,
@@ -570,8 +572,8 @@ fn walk_open_fd(
         match opened {
             Ok(child_fd) => {
                 #[cfg(target_os = "linux")]
-                let child_dev = match linux::fstat_dir_fd(child_fd.0) {
-                    Ok((mtime, ino, dev)) => {
+                let (child_dev, child_expected) = match linux::fstat_dir_fd(child_fd.0) {
+                    Ok((mtime, ino, dev, st_size)) => {
                         let node = &mut ctx.slab.nodes[sd.node_local_idx];
                         node.mtime_sec = mtime;
                         node.inode = ino;
@@ -587,12 +589,22 @@ fn walk_open_fd(
                             drop(child_fd);
                             continue;
                         }
-                        dev
+                        let ec = if ctx.root_is_zfs && dev == ctx.root_dev && st_size >= 2 {
+                            (st_size - 2).min(u32::MAX as i64) as u32
+                        } else {
+                            u32::MAX
+                        };
+                        // Empty OpenZFS directory: zero getdents64 syscalls needed!
+                        if ec == 0 {
+                            drop(child_fd);
+                            continue;
+                        }
+                        (dev, ec)
                     }
-                    Err(_) => parent_dev,
+                    Err(_) => (parent_dev, u32::MAX),
                 };
                 #[cfg(not(target_os = "linux"))]
-                let child_dev = parent_dev;
+                let (child_dev, child_expected) = (parent_dev, sd.expected_entries);
 
                 ctx.path_buf.truncate(base_path_len);
                 if base_path_len > 1 || (base_path_len == 1 && ctx.path_buf[0] != b'/') {
@@ -606,7 +618,7 @@ fn walk_open_fd(
                     child_fd.0,
                     child_ref,
                     child_dev,
-                    sd.expected_entries,
+                    child_expected,
                     depth + 1,
                 );
                 drop(child_fd);
@@ -628,6 +640,8 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
     let root_meta = stat_path(&canonical_root)?;
     let root_dev = root_meta.dev;
     let root_is_slash = canonical_root.as_os_str().as_bytes() == b"/";
+    #[cfg(target_os = "linux")]
+    let root_is_zfs = linux::is_zfs_path(&canonical_root);
 
     let num_threads = options.threads.max(1);
     let injector = Arc::new(Injector::<DirTask>::new());
@@ -755,11 +769,11 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
                         match opened {
                             Ok(fd) => {
                                 #[cfg(target_os = "linux")]
-                                let task_dev = if task.is_root {
-                                    root_dev
+                                let (task_dev, task_expected) = if task.is_root {
+                                    (root_dev, task.expected_entries)
                                 } else {
                                     match linux::fstat_dir_fd(fd.0) {
-                                        Ok((mtime, ino, dev)) => {
+                                        Ok((mtime, ino, dev, st_size)) => {
                                             let (pw, pidx) = unpack_ref(task.parent_ref);
                                             if pw == worker_id && pidx < slab.nodes.len() {
                                                 slab.nodes[pidx].mtime_sec = mtime;
@@ -783,13 +797,25 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
                                                 }
                                                 continue;
                                             }
-                                            dev
+                                            let ec = if root_is_zfs && dev == root_dev && st_size >= 2 {
+                                                (st_size - 2).min(u32::MAX as i64) as u32
+                                            } else {
+                                                u32::MAX
+                                            };
+                                            if ec == 0 {
+                                                drop(fd);
+                                                if pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                                    done.store(true, Ordering::Release);
+                                                }
+                                                continue;
+                                            }
+                                            (dev, ec)
                                         }
-                                        Err(_) => task.parent_dev,
+                                        Err(_) => (task.parent_dev, u32::MAX),
                                     }
                                 };
                                 #[cfg(not(target_os = "linux"))]
-                                let task_dev = root_dev;
+                                let (task_dev, task_expected) = (root_dev, task.expected_entries);
 
                                 path_buf.clear();
                                 path_buf.extend_from_slice(&task.path_bytes);
@@ -798,6 +824,8 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
                                     num_threads,
                                     root_dev,
                                     root_is_slash,
+                                    #[cfg(target_os = "linux")]
+                                    root_is_zfs,
                                     opts: &opts,
                                     local_q: &local_q,
                                     hardlinks: &hardlinks,
@@ -817,7 +845,7 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
                                     fd.0,
                                     task.parent_ref,
                                     task_dev,
-                                    task.expected_entries,
+                                    task_expected,
                                     0,
                                 );
                             }

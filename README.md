@@ -6,7 +6,7 @@ Fast full-disk file tree indexer and disk-usage explorer with zero-copy `mmap` q
 
 - **OS-native parallel scanners**
   - **macOS (APFS):** `getattrlistbulk(2)` + `openat(parent_fd)` DFS + `ATTR_DIR_ENTRYCOUNT` (skips empty dirs and redundant EOF syscalls) + Apple Silicon P-core QoS.
-  - **Linux (ZFS / ext4 / XFS / Btrfs):** `getdents64(2)` + `io_uring` batched `IORING_OP_STATX` + `d_ino` sorting + zero-`statx` directory/symlink traversal (`fstat` on open dir fds).
+  - **Linux (ZFS / ext4 / XFS / Btrfs):** `getdents64(2)` + `statx(AT_STATX_DONT_SYNC)` + `d_ino` sorting + zero-`statx` directory/symlink traversal (`fstat` on open dir fds) + OpenZFS `st_size` empty-dir/EOF-skip (opt-in `io_uring` batching via `SQ_IO_URING=1`).
   - Hardlink deduplication (`nlink > 1` only) and demand-driven work stealing.
 - **Compact `SQI2` index (`mmap`)**
   - `32 B` hot `NodeRecord` (2 per cache line), `16 B` `DirRecord` (dirs only), cold metadata (`mtime`, `inode`, `dev`) split into a `.meta` sidecar.

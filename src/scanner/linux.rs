@@ -23,12 +23,45 @@ impl Drop for OwnedFd {
 
 pub fn set_worker_qos() {}
 
+/// OpenZFS Linux `statfs.f_type` magic (`ZFS_SUPER_MAGIC`).
+/// On OpenZFS, a directory's `st_size` equals its exact entry count + 2 (`.` and `..`),
+/// allowing us to skip `getdents64` on empty dirs (`st_size == 2`) and skip the redundant
+/// second EOF `getdents64` syscall on non-empty dirs.
+pub const ZFS_SUPER_MAGIC: i64 = 0x2fc1_2fc1;
+
+pub fn is_zfs_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    let mut stack_buf = MaybeUninit::<[u8; 4096]>::uninit();
+    let heap_buf;
+    let ptr = if bytes.len() < 4096 {
+        let base = stack_buf.as_mut_ptr() as *mut u8;
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), base, bytes.len());
+            *base.add(bytes.len()) = 0;
+        }
+        base as *const libc::c_char
+    } else {
+        let mut v = Vec::with_capacity(bytes.len() + 1);
+        v.extend_from_slice(bytes);
+        v.push(0);
+        heap_buf = v;
+        heap_buf.as_ptr() as *const libc::c_char
+    };
+    let mut sfs = MaybeUninit::<libc::statfs>::uninit();
+    let rc = unsafe { libc::statfs(ptr, sfs.as_mut_ptr()) };
+    if rc != 0 {
+        return false;
+    }
+    let sfs = unsafe { sfs.assume_init() };
+    (sfs.f_type as i64) == ZFS_SUPER_MAGIC
+}
+
 pub fn default_optimal_threads() -> usize {
-    // On Linux (especially ZFS/NVMe/HDD with blocking metadata reads or cgroup-capped CPUs),
-    // 2x CPU count (up to 64) keeps storage queues saturated without excessive context switching.
+    // 3x available CPUs (clamped 8..=64) keeps storage queues saturated across blocking
+    // VFS `statx`/`getdents64` calls without spawning kernel `io-wq` thread storms.
     std::thread::available_parallelism()
-        .map(|n| (n.get().saturating_mul(2)).clamp(4, 64))
-        .unwrap_or(16)
+        .map(|n| (n.get().saturating_mul(3)).clamp(8, 64))
+        .unwrap_or(24)
 }
 
 #[derive(Clone, Copy)]
@@ -54,7 +87,11 @@ pub struct LinuxWorkerState {
 
 impl LinuxWorkerState {
     pub fn new() -> Self {
-        let disable_uring = std::env::var_os("SQ_NO_IO_URING").is_some();
+        // Direct `statx` is default: under ZFS ARC eviction pressure, per-thread `io_uring`
+        // `IORING_OP_STATX` spawns many `io-wq` threads that contend on `arc_wait_for_eviction`.
+        // Opt in to batched `io_uring` via `SQ_IO_URING=1` when desired.
+        let enable_uring = std::env::var_os("SQ_IO_URING").is_some()
+            && std::env::var_os("SQ_NO_IO_URING").is_none();
         let sort_by_ino = std::env::var_os("SQ_NO_INO_SORT").is_none();
         let uring_batch = std::env::var("SQ_URING_BATCH")
             .ok()
@@ -62,7 +99,7 @@ impl LinuxWorkerState {
             .map(|n| n.clamp(4, 256))
             .unwrap_or(DEFAULT_URING_BATCH);
 
-        let ring = if disable_uring {
+        let ring = if !enable_uring {
             None
         } else {
             let entries = (uring_batch as u32).next_power_of_two().max(64);
@@ -74,8 +111,10 @@ impl LinuxWorkerState {
                 .ok()
         };
 
-        let mut statx_bufs = Vec::with_capacity(uring_batch);
-        statx_bufs.resize_with(uring_batch, MaybeUninit::uninit);
+        let mut statx_bufs = Vec::with_capacity(if ring.is_some() { uring_batch } else { 0 });
+        if ring.is_some() {
+            statx_bufs.resize_with(uring_batch, MaybeUninit::uninit);
+        }
 
         Self {
             ring,
@@ -88,15 +127,16 @@ impl LinuxWorkerState {
 }
 
 /// Fast `fstat(fd)` on an already-open directory fd: ZERO path lookup, ZERO `zpl_lookup`/`zap_lookup`.
+/// Returns `(mtime_sec, inode, dev, st_size)`.
 #[inline]
-pub fn fstat_dir_fd(fd: libc::c_int) -> io::Result<(i64, u64, u64)> {
+pub fn fstat_dir_fd(fd: libc::c_int) -> io::Result<(i64, u64, u64, i64)> {
     let mut st = MaybeUninit::<libc::stat>::uninit();
     let rc = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
     let st = unsafe { st.assume_init() };
-    Ok((st.st_mtime as i64, st.st_ino as u64, st.st_dev as u64))
+    Ok((st.st_mtime as i64, st.st_ino as u64, st.st_dev as u64, st.st_size as i64))
 }
 
 /// Zero-heap-allocation, zero-memset directory open (`openat` when `parent_fd` is `Some`, else `open`).
@@ -193,7 +233,7 @@ fn emit_statx_result<F>(
 pub fn read_dir_fd_visit<F>(
     fd: libc::c_int,
     parent_dev: u64,
-    _expected_entries: u32,
+    expected_entries: u32,
     skip_non_reg_statx: bool,
     scratch: &mut Vec<u8>,
     state: &mut LinuxWorkerState,
@@ -202,6 +242,9 @@ pub fn read_dir_fd_visit<F>(
 where
     F: FnMut(&[u8], u8, u64, u64, i64, u64, u64, u32, u32),
 {
+    if expected_entries == 0 {
+        return Ok(());
+    }
     if scratch.len() < 128 * 1024 {
         scratch.resize(128 * 1024, 0);
     }
@@ -213,6 +256,8 @@ where
         | libc::STATX_SIZE
         | libc::STATX_BLOCKS
         | libc::STATX_MTIME;
+
+    let mut seen_entries: u32 = 0;
 
     loop {
         let nread = unsafe {
@@ -254,6 +299,7 @@ where
             let name = &raw_name[..nul];
 
             if !name.is_empty() && name != b"." && name != b".." {
+                seen_entries = seen_entries.saturating_add(1);
                 if skip_non_reg_statx {
                     match d_type {
                         libc::DT_DIR => {
@@ -290,6 +336,9 @@ where
         }
 
         if state.pending.is_empty() {
+            if expected_entries != u32::MAX && seen_entries >= expected_entries {
+                break;
+            }
             continue;
         }
 
@@ -381,6 +430,11 @@ where
                 emit_statx_result(name, ent.d_ino, ent.d_type, rc, stx, &mut visit);
             }
             start = end;
+        }
+
+        // OpenZFS fast path: skip redundant 2nd EOF `getdents64` syscall once all entries are read!
+        if expected_entries != u32::MAX && seen_entries >= expected_entries {
+            break;
         }
     }
 
