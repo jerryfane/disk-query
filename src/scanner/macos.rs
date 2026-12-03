@@ -21,6 +21,15 @@ const ATTR_FILE_LINKCOUNT: u32 = 0x0000_0001;
 const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
 const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
 
+const FSOPT_NOFOLLOW: u64 = 0x0000_0001;
+const FSOPT_ATTR_CMN_EXTENDED: u64 = 0x0000_0020;
+const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x0000_0008;
+const ATTR_CMNEXT_CLONEID: u32 = 0x0000_0100;
+const ATTR_CMNEXT_EXT_FLAGS: u32 = 0x0000_0200;
+const ATTR_CMNEXT_CLONE_REFCNT: u32 = 0x0000_1000;
+/// APFS extended flag: file may share physical blocks with clones or local snapshots.
+pub const EF_MAY_SHARE_BLOCKS: u64 = 0x0000_0001;
+
 const VREG: u32 = 1;
 const VDIR: u32 = 2;
 const VLNK: u32 = 5;
@@ -71,7 +80,106 @@ extern "C" {
         bufsize: libc::size_t,
         options: u64,
     ) -> libc::c_int;
+    fn getattrlist(
+        path: *const libc::c_char,
+        attrlist: *mut AttrList,
+        attrbuf: *mut libc::c_void,
+        bufsize: libc::size_t,
+        options: u64,
+    ) -> libc::c_int;
     fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: libc::c_int) -> libc::c_int;
+}
+
+/// Live APFS CoW / clone extent metadata for a single file (queried ONLY on `FLAG_COW_SHARED` files
+/// inside `dq reclaim <target>`!).
+#[derive(Debug, Clone, Copy)]
+pub struct ApfsCowInfo {
+    pub private_size: u64,
+    pub clone_id: u64,
+    pub ext_flags: u64,
+    pub clone_refcnt: u32,
+}
+
+/// Query exact APFS `PRIVATESIZE`, `CLONEID`, `EXT_FLAGS`, and `CLONE_REFCNT` for a single path.
+pub fn query_apfs_cow_info(path: &Path) -> Option<ApfsCowInfo> {
+    let bytes = path.as_os_str().as_bytes();
+    let mut stack_buf = std::mem::MaybeUninit::<[u8; 4096]>::uninit();
+    let heap_buf;
+    let ptr = if bytes.len() < 4096 {
+        let base = stack_buf.as_mut_ptr() as *mut u8;
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), base, bytes.len());
+            *base.add(bytes.len()) = 0;
+        }
+        base as *const libc::c_char
+    } else {
+        let mut v = Vec::with_capacity(bytes.len() + 1);
+        v.extend_from_slice(bytes);
+        v.push(0);
+        heap_buf = v;
+        heap_buf.as_ptr() as *const libc::c_char
+    };
+
+    let mut al = AttrList {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: ATTR_CMN_RETURNED_ATTRS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: ATTR_CMNEXT_PRIVATESIZE
+            | ATTR_CMNEXT_CLONEID
+            | ATTR_CMNEXT_EXT_FLAGS
+            | ATTR_CMNEXT_CLONE_REFCNT,
+    };
+
+    let mut buf = [0u8; 128];
+    let rc = unsafe {
+        getattrlist(
+            ptr,
+            &mut al as *mut AttrList,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+            FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let total_len = u32::from_ne_bytes(buf[0..4].try_into().ok()?) as usize;
+    if total_len < 24 || total_len > buf.len() {
+        return None;
+    }
+    let returned = unsafe { ptr::read_unaligned(buf.as_ptr().add(4) as *const AttributeSet) };
+    let mut off = 4 + std::mem::size_of::<AttributeSet>();
+
+    let mut private_size = 0u64;
+    let mut clone_id = 0u64;
+    let mut ext_flags = 0u64;
+    let mut clone_refcnt = 1u32;
+
+    if (returned.forkattr & ATTR_CMNEXT_PRIVATESIZE) != 0 && off + 8 <= total_len {
+        private_size = unsafe { ptr::read_unaligned(buf.as_ptr().add(off) as *const u64) };
+        off += 8;
+    }
+    if (returned.forkattr & ATTR_CMNEXT_CLONEID) != 0 && off + 8 <= total_len {
+        clone_id = unsafe { ptr::read_unaligned(buf.as_ptr().add(off) as *const u64) };
+        off += 8;
+    }
+    if (returned.forkattr & ATTR_CMNEXT_EXT_FLAGS) != 0 && off + 8 <= total_len {
+        ext_flags = unsafe { ptr::read_unaligned(buf.as_ptr().add(off) as *const u64) };
+        off += 8;
+    }
+    if (returned.forkattr & ATTR_CMNEXT_CLONE_REFCNT) != 0 && off + 4 <= total_len {
+        clone_refcnt = unsafe { ptr::read_unaligned(buf.as_ptr().add(off) as *const u32) };
+    }
+
+    Some(ApfsCowInfo {
+        private_size,
+        clone_id,
+        ext_flags,
+        clone_refcnt,
+    })
 }
 
 pub struct OwnedFd(pub libc::c_int);
@@ -159,12 +267,13 @@ pub fn read_dir_fd_visit<F>(
     mut visit: F,
 ) -> io::Result<()>
 where
-    F: FnMut(&[u8], u8, u64, u64, i64, u64, u64, u32, u32),
+    F: FnMut(&[u8], u8, u64, u64, i64, u64, u64, u32, u32, bool),
 {
     if scratch.len() < 128 * 1024 {
         scratch.resize(128 * 1024, 0);
     }
 
+    let mut use_cmnext = true;
     let mut attrlist = AttrList {
         bitmapcount: ATTR_BIT_MAP_COUNT,
         reserved: 0,
@@ -177,24 +286,35 @@ where
         volattr: 0,
         dirattr: ATTR_DIR_ENTRYCOUNT,
         fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH,
-        forkattr: 0,
+        forkattr: ATTR_CMNEXT_EXT_FLAGS,
     };
 
     let mut seen: u32 = 0;
 
     loop {
+        let opts = if use_cmnext { FSOPT_ATTR_CMN_EXTENDED } else { 0 };
         let count = unsafe {
             getattrlistbulk(
                 fd,
                 &mut attrlist as *mut AttrList,
                 scratch.as_mut_ptr() as *mut libc::c_void,
                 scratch.len(),
-                0,
+                opts,
             )
         };
         if count < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if use_cmnext
+                && matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOTSUP) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+                )
+            {
+                use_cmnext = false;
+                attrlist.forkattr = 0;
                 continue;
             }
             return Err(err);
@@ -292,7 +412,14 @@ where
             if (returned.fileattr & ATTR_FILE_DATALENGTH) != 0 && field + 8 <= record_end {
                 let v = unsafe { ptr::read_unaligned(buf.as_ptr().add(field) as *const i64) };
                 data_len = v.max(0) as u64;
-                let _ = field + 8;
+                field += 8;
+            }
+
+            // Extended common attributes (in forkattr when FSOPT_ATTR_CMN_EXTENDED is set)
+            let mut cow_shared = false;
+            if (returned.forkattr & ATTR_CMNEXT_EXT_FLAGS) != 0 && field + 8 <= record_end {
+                let ef = unsafe { ptr::read_unaligned(buf.as_ptr().add(field) as *const u64) };
+                cow_shared = (ef & EF_MAY_SHARE_BLOCKS) != 0;
             }
 
             if !name_slice.is_empty() && name_slice != b"." && name_slice != b".." {
@@ -314,6 +441,7 @@ where
                     dev,
                     nlink,
                     dir_entry_count,
+                    cow_shared,
                 );
             }
 
@@ -336,7 +464,7 @@ pub fn read_dir_bulk(path: &Path, scratch: &mut Vec<u8>) -> io::Result<Vec<DirEn
         fd.0,
         u32::MAX,
         scratch,
-        |name, kind, self_alloc, self_size, mtime_sec, inode, dev, nlink, _ec| {
+        |name, kind, self_alloc, self_size, mtime_sec, inode, dev, nlink, _ec, _cow| {
             entries.push(DirEntryMeta {
                 name: name.to_vec(),
                 kind,

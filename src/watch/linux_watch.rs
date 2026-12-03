@@ -11,9 +11,9 @@ use rustc_hash::FxHashSet;
 
 use crate::updater::DirtyEvent;
 
-const ZFS_SNAP_NAME: &str = "sq-last";
+const ZFS_SNAP_NAME: &str = "dq-last";
 
-/// Incremental ZFS change discovery via `zfs diff -H <dataset>@sq-last`.
+/// Incremental ZFS change discovery via `zfs diff -H <dataset>@dq-last`.
 /// Runs in milliseconds even on multi-terabyte ZFS datasets with tens of millions of files,
 /// then rolls the bookmark snapshot forward cleanly.
 pub fn zfs_diff_dirty_dirs(dataset: &str) -> io::Result<Option<Vec<DirtyEvent>>> {

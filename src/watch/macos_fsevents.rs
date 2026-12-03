@@ -280,7 +280,7 @@ pub fn start_live_stream(
         ));
     }
 
-    let label = b"io.revofusion.sq.fsevents\0";
+    let label = b"io.revofusion.dq.fsevents\0";
     let queue = unsafe { dispatch_queue_create(label.as_ptr() as *const c_char, ptr::null()) };
     unsafe {
         FSEventStreamSetDispatchQueue(stream, queue);
@@ -357,7 +357,7 @@ pub fn replay_since(root: &Path, since_event_id: u64) -> io::Result<(Vec<DirtyEv
         ));
     }
 
-    let label = b"io.revofusion.sq.replay\0";
+    let label = b"io.revofusion.dq.replay\0";
     let queue = unsafe { dispatch_queue_create(label.as_ptr() as *const c_char, ptr::null()) };
     unsafe {
         FSEventStreamSetDispatchQueue(stream, queue);

@@ -1,24 +1,26 @@
-# sq
+# Disk Query (`dq`)
 
-Fast full-disk & Git file tree indexer with zero-copy `mmap` queries, bitmask fuzzy search, compact block-trigram content grep, snapshot growth diffs, and incremental delta updates.
+Fast full-disk & Git file tree indexer with instant queries, fuzzy search, content grep, snapshot growth diffs, and live incremental updates.
 
 ## Features
 
-- **OS-native parallel scanners**
-  - **macOS (APFS):** `getattrlistbulk(2)` + `openat(parent_fd)` DFS + `ATTR_DIR_ENTRYCOUNT` (skips empty dirs and redundant EOF syscalls) + Apple Silicon QoS.
-  - **Linux (ZFS / ext4 / XFS / Btrfs):** `getdents64(2)` + `statx(AT_STATX_DONT_SYNC)` + `d_ino` sorting + zero-`statx` dir/symlink traversal (`fstat` on open fds) + OpenZFS `st_size` empty-dir/EOF-skip (opt-in `io_uring` via `SQ_IO_URING=1`).
-  - **Strict private-folder skip list ON by default:** excludes `.ssh`, `.gnupg`, `.aws`, `.kube`, `Keychains`, `1Password`, `Bitwarden`, `Messages`, `Mail`, `Cookies`, etc. *before* `openat()` so sensitive names never enter the index (plus auto-loads `~/.config/sq/ignore`; opt out with `--include-private`).
-  - **Git-aware fast mode (`sq scan --git`):** zero-copy `.git/index` v2/v3/v4 `mmap` parser (`--tracked-only` indexes 50k+ files in milliseconds with zero dir walks) + nested `.gitignore`-pruned untracked discovery.
-- **Compact `SQI2` zero-copy `mmap` index**
-  - `32 B` hot `NodeRecord` (2/cache line), `16 B` `DirRecord`, cold `.meta` sidecar, `8 B/node` `.fmask` 64-bit char-presence bitmask sidecar, and `SQD2` per-directory `.delta` overlays (`FSEvents` / `zfs diff` / `fanotify`).
-- **Instant search, Git status, and server-ops analytics (`--json` supported)**
-  - `sq fuzzy`: 64-bit bitmask prefilter + boundary-aware fuzzy scorer + top-K heap (0-typo fast path with automatic 1-typo fallback).
-  - `sq find`: multi-threaded SIMD `memchr::memmem` substring search over flat NUL-delimited names.
-  - `sq grep-index` / `sq grep`: 16-file BFS-block inverted trigram index (`SQT2`, **~4.6% of raw source size**) with SIMD verification.
-  - `sq git-status`: parallel `.git/index` mmap + OS-native bulk stat + pure-Rust SHA-1 verification (no `libgit2`).
-  - `sq diff`: instant snapshot growth/shrink diff (auto-rotates previous scan to `<index>.prev`).
-  - `sq stale`: bottom-up `max_mtime` rollup to spot biggest untouched cache folders (`--days 7 --json`).
-  - `sq reclaim`: exact hardlink-aware space freed if a folder were deleted (excludes inodes shared outside the target).
+- **Fast full-disk & Git scanning**
+  - Scans millions of files across macOS and Linux in seconds and saves a persistent index so follow-up queries run in milliseconds instead of re-walking the disk.
+  - **Git-aware mode (`dq scan --git`):** indexes repositories directly from Git metadata while respecting `.gitignore` rules (including nested `.gitignore` files), with `--tracked-only` for millisecond repo snapshots.
+  - **Private folders excluded by default:** skips sensitive directories (`.ssh`, `.gnupg`, `.aws`, `.kube`, `Keychains`, `1Password`, `Bitwarden`, `Messages`, `Mail`, `Cookies`, etc.) before entering them so private filenames never enter the index, and automatically loads `~/.config/dq/ignore` (opt out with `--include-private`).
+- **Instant search & Git status**
+  - **Fuzzy file search (`dq fuzzy`):** typo-tolerant, path-aware fuzzy matching across millions of files in milliseconds.
+  - **Substring search (`dq find`):** fast filename filtering with size thresholds and file/directory filters.
+  - **Indexed content grep (`dq grep-index` / `dq grep`):** compact content index (~4–5% of source size) for millisecond codebase search.
+  - **Fast Git status (`dq git-status`):** parallel modified, deleted, and untracked file detection for large repositories.
+- **Disk usage & server-ops analytics** (all support `--json` for scripts & monitoring)
+  - **Top space hogs & trees (`dq top` / `dq tree`):** instant breakdown of largest files and folders at any path.
+  - **Growth & shrink diffs (`dq diff`, `dq diff --since 24h`, `dq diff --since 7d`):** pinpoint which folders grew or shrank since the last scan or over rolling history snapshots (`dq history`).
+  - **Recent writes (`dq recent --since 24h` / `7d`):** find folders with the most newly written data even without prior snapshots.
+  - **Stale cache detection (`dq stale --days 7`):** surface the largest untouched folders without duplicate nested-folder noise.
+  - **True reclaimable space (`dq reclaim`):** calculates how much disk space deleting a folder will actually free — accounting for hardlinks shared outside the folder, APFS CoW clones, Btrfs/XFS reflinks, and active ZFS snapshots.
+- **Incremental updates (`dq update` / `dq watch` / `dq compact`)**
+  - Keeps indexes fresh in milliseconds using native filesystem change tracking on macOS and ZFS diffs on Linux, without full re-scans.
 
 ## Install
 
@@ -29,37 +31,40 @@ cargo install --path .
 Or build locally:
 
 ```bash
-cargo build --release   # binary at ./target/release/sq
+cargo build --release   # binary at ./target/release/dq
 ```
 
 ## Usage
 
 ```bash
-# Full disk or directory scan (default index: ~/.cache/sq/disk.sqi; auto-rotates previous to .prev)
-sq scan /
-sq scan ~/Projects --git --tracked-only   # instant .git/index mmap scan
+# Full disk or directory scan (default index: ~/.cache/dq/disk.dqi; auto-records rolling history)
+dq scan /
+dq scan ~/Projects --git --tracked-only    # fast Git repository scan
 
 # Disk usage & server-ops analytics (all support --json)
-sq top ~ -n 20
-sq tree ~ --depth 2 --limit 10
-sq diff --min-delta 100M --json           # what grew/shrank since last scan
-sq stale --days 7 --min-size 100M --json  # biggest untouched folders
-sq reclaim ~/caches/model --json          # true unique space freed
+dq top ~ -n 20
+dq tree ~ --depth 2 --limit 10
+dq diff --min-delta 100M --json            # what grew/shrank since last scan
+dq diff --since 24h --min-delta 100M       # what grew/shrank over the last 24h (or 7d)
+dq history                                 # list rolling snapshots
+dq recent --since 24h --min-size 100M      # largest folders with recent writes (no history needed)
+dq stale --days 7 --min-size 100M --json   # biggest untouched folders
+dq reclaim ~/caches/model --json           # true space freed (hardlink + CoW + snapshot aware)
 
-# File search, fuzzy search, Git status, and trigram content grep
-sq find ".gguf" --min-size 100M
-sq fuzzy "engine/main.rs" --files -n 20
-sq git-status ~/Projects/repo --json
-sq grep-index && sq grep "BlockHeader" -n 50 --json
+# File search, fuzzy search, Git status, and content grep
+dq find ".gguf" --min-size 100M
+dq fuzzy "engine/main.rs" --files -n 20
+dq git-status ~/Projects/repo --json
+dq grep-index && dq grep "BlockHeader" -n 50 --json
 
-# Incremental updates & compaction (macOS FSEvents or Linux ZFS)
-sq update /
-sq update /data --zfs-dataset tank/data
-sq watch / --interval 120
-sq compact
+# Incremental updates & compaction
+dq update /
+dq update /data --zfs-dataset tank/data
+dq watch / --interval 120
+dq compact
 ```
 
-Use `-i <path>` to target a specific `.sqi` file, `-x` (`--one-file-system`) to stay on one mount, and `-j <N>` to pin worker threads.
+Use `-i <path>` to target a specific `.dqi` file, `-x` (`--one-file-system`) to stay on one mount, and `-j <N>` to pin worker threads.
 
 ---
 
@@ -69,7 +74,7 @@ Use `-i <path>` to target a specific `.sqi` file, `-x` (`--one-file-system`) to 
 
 | Tool | Time (`12` threads) | Output | Follow-up `top` / `find` |
 |---|---:|---|---:|
-| **`sq -j 12`** | **`3.19s–5.18s` walk / `3.45s–6.06s` total** | **Persistent `.sqi` + `.meta` + `.fmask` mmap index** | **`~40 µs` `top` / `1.1 ms` `find`** |
+| **`dq -j 12`** | **`3.19s–5.18s` walk / `3.45s–6.06s` total** | **Persistent `.dqi` + `.meta` + `.fmask` mmap index** | **`~40 µs` `top` / `1.1 ms` `find`** |
 | `dua -t 12` (v3.1.0) | `5.95s` | Top-level aggregate only | re-walk |
 | `dumac` (`RAYON_NUM_THREADS=12`) | `7.54s` | Single total size only | re-walk |
 | `diskus -j 12` (v0.9.0) | `20.72s` | Single total size only | re-walk |
@@ -82,7 +87,7 @@ Use `-i <path>` to target a specific `.sqi` file, `-x` (`--one-file-system`) to 
 
 | Tool | Time (`16` threads) | Output | Follow-up `top` / `find` / `fuzzy` |
 |---|---:|---|---:|
-| **`sq -j 16`** | **`9.82s` walk (`889k/s`) / `13.06s` total** | **Persistent `.sqi` + `.meta` + `.fmask` (`681 MiB`)** | **`60 µs` `top` / `19.9 ms` `find` / `30.9 ms` `fuzzy`** |
+| **`dq -j 16`** | **`9.82s` walk (`889k/s`) / `13.06s` total** | **Persistent `.dqi` + `.meta` + `.fmask` (`681 MiB`)** | **`60 µs` `top` / `19.9 ms` `find` / `21.8 ms` `fuzzy`** |
 | `gdu` (`GOMAXPROCS=16`, v5.39.0) | `21.15s` | In-memory tree only | re-walk |
 | `diskus -j 16` (v0.9.0) | `24.10s` | Single total size only | re-walk |
 | `dua -t 16` (v3.1.0) | `34.86s` | Top-level aggregate only | re-walk |
@@ -91,23 +96,24 @@ Use `-i <path>` to target a specific `.sqi` file, `-x` (`--one-file-system`) to 
 
 ### 3. File Search & Fuzzy Search — macOS APFS (1.23M nodes, **12 threads**)
 
-| Query | `sq find` (SIMD substr) | **`sq fuzzy`** (`.fmask` bitmask) | `fff` (`neo_frizbee` fuzzy, 1.07M files) |
+| Query | `dq find` (SIMD substr) | **`dq fuzzy`** (`.fmask` bitmask) | `fff` (`neo_frizbee` fuzzy, 1.07M files) |
 |---|---:|---:|---:|
 | `Cargo.toml` | `1.07 ms` | **`2.93 ms`** (`0.36 ms` on 58k git index) | `13.62 ms` (**`4.6×` slower**) |
 | `main.rs` | `1.09 ms` | **`2.67 ms`** (`0.52 ms` on 58k git index) | `77.54 ms` (**`29.1×` slower**) |
 | `config` | `1.42 ms` | **`3.67 ms`** (`0.38 ms` on 58k git index) | `53.44 ms` (**`14.6×` slower**) |
 
-*(In-process mmap timings; `fff` exact-parity full scan on the same 1.07M-file tree took `5.63s` with its Zig `zlob` walker vs `sq` `4.99s` walk / `5.24s` total.)*
+*(In-process mmap timings; `fff` exact-parity full scan on the same 1.07M-file tree took `5.63s` with its Zig `zlob` walker vs `dq` `4.99s` walk / `5.24s` total.)*
 
 ### 4. Git Indexing, `git-status`, Trigram `grep`, and Ops Analytics — macOS (**12 threads**)
 
-| Operation | **`sq` (`-j 12`)** | Baseline (`12` threads where applicable) | Notes |
+| Operation | **`dq` (`-j 12`)** | Baseline (`12` threads where applicable) | Notes |
 |---|---:|---:|---|
 | Git repo indexing (`Ethereum`, 58k tracked nodes) | **`9–31 ms`** (`--git --tracked-only`) | `fff` (`ripgrep`): `543 ms` / `fd -j 12`: `193 ms` | Zero-walk `.git/index` mmap |
 | `git status` (`erigon`, 8,479 tracked files) | **`10–62 ms`** (`26–84 ms` CLI) | `git status --porcelain`: `35–183 ms` | Exact `M=0 D=0 ?=0` parity |
 | Content grep (`BlockHeader`, 46k files / `447 MiB`) | **`4.15 ms`** (`24 ms` CLI) | `rg -j 12`: `1,228–4,582 ms` | `.trigram` = **`20.47 MiB` (`4.58%` of source)** |
 | Content grep (`ExecutionPayload`) | **`3.17 ms`** (`23 ms` CLI) | `rg -j 12`: `1,001–3,593 ms` | `~300×` faster via block postings |
 | Content grep (absent symbol, 0 hits) | **`0.17 ms`** (`20 ms` CLI) | `rg -j 12`: `992–2,149 ms` | `0` candidate files opened |
-| Snapshot `sq diff --json` (`1.23M` / `8.70M` nodes) | **`20.5 ms` / `378 ms`** | full re-scan (`3.5–13s`) | Instant growth/shrink diff |
-| `sq stale --days 7 --json` (`1.23M` / `8.70M` nodes) | **`7.1 ms` / `140.5 ms`** | full `find -mtime` walk | Non-overlapping stale roots |
-| `sq reclaim reth --json` (`1.23M` nodes) | **`5.1 ms`** | manual inode dedup | Exact unique space freed |
+| Snapshot `dq diff --json` (`1.23M` / `8.70M` nodes) | **`20.5 ms` / `36.8 ms`** (`26.5 ms` `--since 24h`) | full re-scan (`3.5–13s`) | Instant growth/shrink diff |
+| `dq stale --days 7 --json` (`1.23M` / `8.70M` nodes) | **`7.1 ms` / `72.2 ms`** | full `find -mtime` walk | Non-overlapping stale roots |
+| `dq recent --since 24h --json` (`8.70M` nodes) | **`53.2 ms`** | full `find -mtime` walk | Single-index recent writes |
+| `dq reclaim --json` (`1.23M` nodes) | **`5.1 ms`** | manual inode/CoW dedup | Hardlink + APFS CoW + Btrfs/XFS + ZFS snapshot aware |

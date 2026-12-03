@@ -1,9 +1,9 @@
 use std::mem::{align_of, size_of};
 use std::path::{Path, PathBuf};
 
-pub const MAGIC: [u8; 8] = *b"SQI2\0\0\0\0";
+pub const MAGIC: [u8; 8] = *b"DQI2\0\0\0\0";
 pub const VERSION: u32 = 2;
-pub const DELTA_MAGIC: [u8; 8] = *b"SQD2\0\0\0\0";
+pub const DELTA_MAGIC: [u8; 8] = *b"DQD2\0\0\0\0";
 pub const DELTA_VERSION: u32 = 2;
 pub const NO_NODE: u32 = u32::MAX;
 
@@ -16,15 +16,20 @@ pub const KIND_OTHER: u8 = 3;
 pub const FLAG_HARDLINK_DEDUP: u8 = 1 << 3;
 pub const FLAG_READ_ERROR: u8 = 1 << 4;
 pub const FLAG_DIR_UNSORTED: u8 = 1 << 5;
+pub const FLAG_MULTI_LINK: u8 = 1 << 6;
+pub const FLAG_COW_SHARED: u8 = 1 << 7;
 
 pub const HEADER_FLAG_ONE_FS: u32 = 1 << 0;
 pub const HEADER_FLAG_NUL_DELIM_NAMES: u32 = 1 << 1;
+pub const HEADER_FLAG_HAS_MULTILINK: u32 = 1 << 2;
+pub const HEADER_FLAG_FMASK_V2: u32 = 1 << 3;
+pub const HEADER_FLAG_HAS_COW_BIT: u32 = 1 << 4;
 
 const NAME_OFF_MASK: u64 = (1u64 << 40) - 1;
 const NAME_LEN_SHIFT: u32 = 40;
 const FLAGS_SHIFT: u32 = 56;
 
-/// Fixed 128-byte aligned header at offset 0 of every `.sqi` v2 index file.
+/// Fixed 128-byte aligned header at offset 0 of every `.dqi` v2 index file.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct FileHeader {
@@ -124,6 +129,16 @@ impl NodeRecord {
     pub const fn is_dir_unsorted(&self) -> bool {
         (self.flags() & FLAG_DIR_UNSORTED) != 0
     }
+
+    #[inline]
+    pub const fn is_multi_link(&self) -> bool {
+        (self.flags() & FLAG_MULTI_LINK) != 0
+    }
+
+    #[inline]
+    pub const fn is_cow_shared(&self) -> bool {
+        (self.flags() & FLAG_COW_SHARED) != 0
+    }
 }
 
 /// Directory-only extension record (16 bytes, allocated ONLY for ~10% of nodes that are dirs).
@@ -178,6 +193,12 @@ pub fn trigram_path_for(index_path: &Path) -> PathBuf {
 pub fn prev_path_for(index_path: &Path) -> PathBuf {
     let mut os = index_path.as_os_str().to_os_string();
     os.push(".prev");
+    PathBuf::from(os)
+}
+
+pub fn history_path_for(index_path: &Path) -> PathBuf {
+    let mut os = index_path.as_os_str().to_os_string();
+    os.push(".history");
     PathBuf::from(os)
 }
 

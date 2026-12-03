@@ -17,7 +17,7 @@ use crate::format::{
     MAGIC, NO_NODE, VERSION,
 };
 
-/// Unified live view of any node (whether from the immutable base `.sqi` or the `.delta` overlay).
+/// Unified live view of any node (whether from the immutable base `.dqi` or the `.delta` overlay).
 #[derive(Debug, Clone, Copy)]
 pub struct NodeView {
     pub id: NodeRef,
@@ -48,7 +48,7 @@ impl NodeView {
     }
 }
 
-/// Zero-copy memory-mapped reader for `SQI2` index files with transparent `SQD1` delta overlay
+/// Zero-copy memory-mapped reader for `DQI2` index files with transparent `DQD2` delta overlay
 /// and parallel multi-core `top --recursive` + SIMD `find`.
 pub struct MmapIndex {
     mmap: Mmap,
@@ -72,7 +72,7 @@ impl MmapIndex {
         if header.magic != MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid sq SQI2 index magic (re-scan to upgrade older index)",
+                "invalid dq DQI2 index magic (re-scan to upgrade older index)",
             ));
         }
         if header.version != VERSION {

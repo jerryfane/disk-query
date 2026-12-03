@@ -5,27 +5,31 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 
-use sq::analytics::{diff_indexes, find_stale_folders, json_escape, true_reclaimable};
-use sq::builder::build_and_write_index;
-use sq::delta::NodeRef;
-use sq::format::{format_bytes, parse_size, prev_path_for};
-use sq::fuzzy::fuzzy_search;
-use sq::git::{git_status, scan_git_tree};
-use sq::index::MmapIndex;
-use sq::scanner::{scan_tree, ScanOptions};
-use sq::trigram::{build_trigram_index, grep_index};
-use sq::updater::compact_index;
-use sq::watch::{current_journal_cursor, run_watch_daemon, update_once};
+use dq::analytics::{
+    append_history_snapshot, diff_indexes, diff_since_history, find_recent_writes,
+    find_stale_folders, json_escape, list_history_snapshots, parse_duration_secs, true_reclaimable,
+    HISTORY_MIN_DIR_BYTES,
+};
+use dq::builder::build_and_write_index;
+use dq::delta::NodeRef;
+use dq::format::{format_bytes, parse_size, prev_path_for};
+use dq::fuzzy::fuzzy_search;
+use dq::git::{git_status, scan_git_tree};
+use dq::index::MmapIndex;
+use dq::scanner::{scan_tree, ScanOptions};
+use dq::trigram::{build_trigram_index, grep_index};
+use dq::updater::compact_index;
+use dq::watch::{current_journal_cursor, run_watch_daemon, update_once};
 
 #[derive(Parser)]
 #[command(
-    name = "sq",
+    name = "dq",
     version,
-    about = "Ultra-fast full-disk & Git file tree indexer with zero-copy mmap queries, fuzzy/trigram search, and snapshot diffs"
+    about = "Disk Query (dq) — fast full-disk & Git file tree indexer with instant queries, fuzzy search, content grep, and snapshot diffs"
 )]
 struct Cli {
-    /// Path to the binary index file (.sqi)
-    #[arg(short = 'i', long = "index", global = true, default_value = "~/.cache/sq/disk.sqi")]
+    /// Path to the binary index file (.dqi)
+    #[arg(short = 'i', long = "index", global = true, default_value = "~/.cache/dq/disk.dqi")]
     index: String,
 
     #[command(subcommand)]
@@ -34,7 +38,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Parallel scan of a directory, disk, or Git workspace into a compact SQI2 index
+    /// Parallel scan of a directory, disk, or Git workspace into a compact DQI2 index
     Scan {
         /// Root directory to index (e.g. / or ~/Projects or /nvme/guests)
         #[arg(default_value = ".")]
@@ -81,7 +85,7 @@ enum Commands {
         zfs_dataset: Option<String>,
     },
 
-    /// Compact base .sqi + sidecar .delta into a fresh pre-sorted SQI2 index
+    /// Compact base .dqi + sidecar .delta into a fresh pre-sorted DQI2 index
     Compact,
 
     /// Background incremental daemon that flushes tiny .delta overlays every --interval seconds
@@ -199,12 +203,15 @@ enum Commands {
         json: bool,
     },
 
-    /// Instant snapshot diff ("what grew since yesterday?") between two .sqi indexes
+    /// Instant snapshot diff ("what grew since yesterday?") between two .dqi indexes or rolling .history
     Diff {
-        /// Older index path (defaults to `<index>.prev`)
+        /// Older index path (defaults to `<index>.prev` unless `--since` is set)
         old_index: Option<PathBuf>,
         /// Newer index path (defaults to `<index>`)
         new_index: Option<PathBuf>,
+        /// Compare live index against rolling `.history` snapshot closest to `now - <duration>` (e.g. `24h`, `7d`, `6h`)
+        #[arg(long)]
+        since: Option<String>,
         /// Minimum absolute byte delta to report (e.g. 10M, 1G)
         #[arg(long, default_value = "1M")]
         min_delta: String,
@@ -215,6 +222,37 @@ enum Commands {
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
         /// Compare apparent logical bytes instead of allocated disk blocks
+        #[arg(long)]
+        apparent: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List rolling dir-only snapshots stored in `<index>.history`
+    History {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Single-index mtime rollup ("what was written in the last 24h / 7d?" — zero prior history needed)
+    Recent {
+        /// Optional subtree root inside the index
+        path: Option<PathBuf>,
+        /// Lookback window (e.g. `24h`, `7d`, `6h`)
+        #[arg(long, default_value = "24h")]
+        since: String,
+        /// Minimum recent bytes per folder (e.g. 10M, 100M)
+        #[arg(long, default_value = "10M")]
+        min_size: String,
+        /// Maximum directory depth
+        #[arg(short = 'd', long, default_value_t = 6)]
+        depth: usize,
+        /// Maximum folders to report
+        #[arg(short = 'n', long, default_value_t = 25)]
+        limit: usize,
+        /// Use apparent logical bytes instead of allocated disk blocks
         #[arg(long)]
         apparent: bool,
         /// Emit machine-readable JSON
@@ -271,7 +309,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Build compact 16-file block inverted trigram sidecar (<index>.trigram) for instant sq grep
+    /// Build compact 16-file block inverted trigram sidecar (<index>.trigram) for instant dq grep
     GrepIndex {
         /// Worker threads
         #[arg(short = 'j', long)]
@@ -384,6 +422,10 @@ fn run() -> Result<(), String> {
             let build_start = Instant::now();
             let summary = build_and_write_index(&scan, &index_path, cursor)
                 .map_err(|e| format!("write index failed: {e}"))?;
+            // Append compact dir-only snapshot (< 1 MiB) to rolling `.history` for `dq diff --since 24h/7d`
+            if let Ok(live_idx) = MmapIndex::open(&index_path) {
+                let _ = append_history_snapshot(&live_idx, HISTORY_MIN_DIR_BYTES);
+            }
             let build_ms = build_start.elapsed().as_millis();
             let total_ms = total_start.elapsed().as_millis();
             let rate = if scan.duration_ms > 0 {
@@ -411,7 +453,7 @@ fn run() -> Result<(), String> {
                 scan.duration_ms, rate, build_ms, total_ms
             );
             println!(
-                "  Index:    {} hot (.sqi) + {} cold (.meta) | journal cursor: {}",
+                "  Index:    {} hot (.dqi) + {} cold (.meta) | journal cursor: {}",
                 format_bytes(summary.index_bytes),
                 format_bytes(summary.meta_bytes),
                 cursor
@@ -431,14 +473,20 @@ fn run() -> Result<(), String> {
             }
             update_once(&root, &index_path, &opts, zfs_dataset.as_deref())
                 .map_err(|e| format!("update failed: {e}"))?;
+            if let Ok(live_idx) = MmapIndex::open(&index_path) {
+                let _ = append_history_snapshot(&live_idx, HISTORY_MIN_DIR_BYTES);
+            }
         }
 
         Commands::Compact => {
             let t0 = Instant::now();
             let summary = compact_index(&index_path)
                 .map_err(|e| format!("compact failed: {e}"))?;
+            if let Ok(live_idx) = MmapIndex::open(&index_path) {
+                let _ = append_history_snapshot(&live_idx, HISTORY_MIN_DIR_BYTES);
+            }
             println!(
-                "Compacted {} in {} ms -> {} nodes ({} hot .sqi + {} cold .meta, {} alloc)",
+                "Compacted {} in {} ms -> {} nodes ({} hot .dqi + {} cold .meta, {} alloc)",
                 index_path.display(),
                 t0.elapsed().as_millis(),
                 summary.node_count,
@@ -701,6 +749,7 @@ fn run() -> Result<(), String> {
         Commands::Diff {
             old_index,
             new_index,
+            since,
             min_delta,
             depth,
             limit,
@@ -709,12 +758,22 @@ fn run() -> Result<(), String> {
         } => {
             let min_abs = parse_size(&min_delta)?;
             let new_p = new_index.unwrap_or_else(|| index_path.clone());
-            let old_p = old_index.unwrap_or_else(|| prev_path_for(&new_p));
-            let old_idx = MmapIndex::open(&old_p)
-                .map_err(|e| format!("open old snapshot {}: {e}", old_p.display()))?;
-            let new_idx = MmapIndex::open(&new_p)
-                .map_err(|e| format!("open new snapshot {}: {e}", new_p.display()))?;
-            let rep = diff_indexes(&old_idx, &new_idx, min_abs, limit, depth, apparent);
+            let (old_label, rep) = if let Some(since_str) = since {
+                let secs = parse_duration_secs(&since_str)?;
+                let live_idx = MmapIndex::open(&new_p)
+                    .map_err(|e| format!("open {}: {e}", new_p.display()))?;
+                let r = diff_since_history(&live_idx, secs, min_abs, limit, depth, apparent)
+                    .map_err(|e| format!("history diff failed: {e}"))?;
+                (format!("history(-{since_str})"), r)
+            } else {
+                let old_p = old_index.unwrap_or_else(|| prev_path_for(&new_p));
+                let old_idx = MmapIndex::open(&old_p)
+                    .map_err(|e| format!("open old snapshot {}: {e}", old_p.display()))?;
+                let new_idx = MmapIndex::open(&new_p)
+                    .map_err(|e| format!("open new snapshot {}: {e}", new_p.display()))?;
+                let r = diff_indexes(&old_idx, &new_idx, min_abs, limit, depth, apparent);
+                (old_p.display().to_string(), r)
+            };
 
             if json {
                 print!(
@@ -759,7 +818,7 @@ fn run() -> Result<(), String> {
             } else {
                 println!(
                     "Snapshot diff: {} -> {} (net {} | {} -> {})",
-                    old_p.display(),
+                    old_label,
                     new_p.display(),
                     format_signed_bytes(rep.total_delta_bytes),
                     format_bytes(rep.total_old_bytes),
@@ -797,6 +856,102 @@ fn run() -> Result<(), String> {
             }
         }
 
+        Commands::History { json } => {
+            let snaps = list_history_snapshots(&index_path)
+                .map_err(|e| format!("read history for {}: {e}", index_path.display()))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if json {
+                print!("{{\"snapshots\":[");
+                for (i, s) in snaps.iter().enumerate() {
+                    if i > 0 {
+                        print!(",");
+                    }
+                    let age_h = ((now - s.timestamp_unix).max(0) as f64) / 3600.0;
+                    print!(
+                        "{{\"timestamp_unix\":{},\"age_hours\":{:.2},\"total_alloc_bytes\":{},\"total_apparent_bytes\":{},\"total_files\":{},\"dir_entries\":{}}}",
+                        s.timestamp_unix, age_h, s.total_alloc, s.total_size, s.total_files, s.dir_entries
+                    );
+                }
+                println!("]}}");
+            } else {
+                println!("{:>12}  {:>8}  {:>10}  {:>10}  {:>9}  DIRS", "TIMESTAMP", "AGE", "ALLOC", "APPARENT", "FILES");
+                for s in &snaps {
+                    let age_h = ((now - s.timestamp_unix).max(0) as f64) / 3600.0;
+                    println!(
+                        "{:>12}  {:6.1}h  {:>10}  {:>10}  {:>9}  {}",
+                        s.timestamp_unix,
+                        age_h,
+                        format_bytes(s.total_alloc),
+                        format_bytes(s.total_size),
+                        s.total_files,
+                        s.dir_entries
+                    );
+                }
+            }
+        }
+
+        Commands::Recent {
+            path,
+            since,
+            min_size,
+            depth,
+            limit,
+            apparent,
+            json,
+        } => {
+            let since_secs = parse_duration_secs(&since)?;
+            let min_bytes = parse_size(&min_size)?;
+            let idx = MmapIndex::open(&index_path)
+                .map_err(|e| format!("open {}: {e}", index_path.display()))?;
+            let start = resolve_target(&idx, path.as_deref())?;
+            let rep = find_recent_writes(&idx, start, since_secs, min_bytes, limit, depth, apparent)
+                .map_err(|e| format!("recent failed: {e}"))?;
+            if json {
+                print!(
+                    "{{\"root\":{},\"since_secs\":{},\"total_recent_bytes\":{},\"total_recent_files\":{},\"duration_us\":{},\"folders\":[",
+                    json_escape(&rep.root.display().to_string()),
+                    rep.since_secs,
+                    rep.total_recent_bytes,
+                    rep.total_recent_files,
+                    rep.duration_us
+                );
+                for (i, f) in rep.folders.iter().enumerate() {
+                    if i > 0 {
+                        print!(",");
+                    }
+                    print!(
+                        "{{\"path\":{},\"recent_bytes\":{},\"recent_files\":{},\"total_bytes\":{}}}",
+                        json_escape(&f.path.display().to_string()),
+                        f.recent_bytes,
+                        f.recent_files,
+                        f.total_bytes
+                    );
+                }
+                println!("]}}");
+            } else {
+                println!(
+                    "Recent writes (last {}): {} across {} files",
+                    since,
+                    format_bytes(rep.total_recent_bytes),
+                    rep.total_recent_files
+                );
+                println!("{:>10}  {:>9}  {:>10}  PATH", "RECENT", "RFILES", "TOTAL");
+                for f in &rep.folders {
+                    println!(
+                        "{:>10}  {:>9}  {:>10}  {}/",
+                        format_bytes(f.recent_bytes),
+                        f.recent_files,
+                        format_bytes(f.total_bytes),
+                        f.path.display()
+                    );
+                }
+                eprintln!("(recent query computed from mmap in {} µs)", rep.duration_us);
+            }
+        }
+
         Commands::Reclaim {
             path,
             threads,
@@ -811,15 +966,18 @@ fn run() -> Result<(), String> {
             let pstr = rep.path.display().to_string();
             if json {
                 println!(
-                    "{{\"path\":{},\"total_alloc_bytes\":{},\"unique_reclaimable_alloc_bytes\":{},\"shared_outside_alloc_bytes\":{},\"total_apparent_bytes\":{},\"unique_reclaimable_apparent_bytes\":{},\"unique_files\":{},\"shared_outside_files\":{},\"duration_us\":{}}}",
+                    "{{\"path\":{},\"total_alloc_bytes\":{},\"unique_reclaimable_alloc_bytes\":{},\"shared_outside_alloc_bytes\":{},\"cow_shared_alloc_bytes\":{},\"snapshot_pinned_alloc_bytes\":{},\"total_apparent_bytes\":{},\"unique_reclaimable_apparent_bytes\":{},\"unique_files\":{},\"shared_outside_files\":{},\"cow_shared_files\":{},\"duration_us\":{}}}",
                     json_escape(&pstr),
                     rep.total_alloc_bytes,
                     rep.unique_reclaimable_alloc_bytes,
                     rep.shared_outside_alloc_bytes,
+                    rep.cow_shared_alloc_bytes,
+                    rep.snapshot_pinned_alloc_bytes,
                     rep.total_apparent_bytes,
                     rep.unique_reclaimable_apparent_bytes,
                     rep.unique_files,
                     rep.shared_outside_files,
+                    rep.cow_shared_files,
                     rep.duration_us
                 );
             } else {
@@ -835,11 +993,24 @@ fn run() -> Result<(), String> {
                     rep.unique_files
                 );
                 println!(
-                    "Shared outside target: {} ({} hardlinked files NOT freed)",
+                    "Hardlink-shared out:   {} ({} hardlinked files NOT freed)",
                     format_bytes(rep.shared_outside_alloc_bytes),
                     rep.shared_outside_files
                 );
-                eprintln!("(reclaim computed from mmap in {} µs)", rep.duration_us);
+                if rep.cow_shared_alloc_bytes > 0 || rep.cow_shared_files > 0 {
+                    println!(
+                        "CoW-shared (clones):   {} ({} CoW-cloned/reflinked files)",
+                        format_bytes(rep.cow_shared_alloc_bytes),
+                        rep.cow_shared_files
+                    );
+                }
+                if rep.snapshot_pinned_alloc_bytes > 0 {
+                    println!(
+                        "Snapshot-pinned (ZFS): {} (held by active ZFS snapshot)",
+                        format_bytes(rep.snapshot_pinned_alloc_bytes)
+                    );
+                }
+                eprintln!("(reclaim computed in {} µs)", rep.duration_us);
             }
         }
 
@@ -1042,7 +1213,7 @@ fn run() -> Result<(), String> {
                 .map_err(|e| format!("open {}: {e}", index_path.display()))?;
             let h = idx.header();
             let root = idx.node_view(NodeRef::Base(0));
-            println!("Index:          {} (SQI2)", index_path.display());
+            println!("Index:          {} (DQI2)", index_path.display());
             println!("Root:           {}", idx.root_path().display());
             println!(
                 "Base nodes:     {} ({} dirs) | Live: {} files, {} dirs",
@@ -1079,7 +1250,7 @@ fn run() -> Result<(), String> {
             if let Some(t) = threads {
                 opts.threads = t.max(1);
             }
-            let tmp = std::env::temp_dir().join(format!("sq-bench-{}.sqi", std::process::id()));
+            let tmp = std::env::temp_dir().join(format!("dq-bench-{}.dqi", std::process::id()));
             let t0 = Instant::now();
             let cursor = current_journal_cursor();
             let scan = scan_tree(&root, &opts).map_err(|e| format!("scan failed: {e}"))?;
@@ -1107,10 +1278,10 @@ fn run() -> Result<(), String> {
             let fuzzy_us = fz0.elapsed().as_micros();
 
             let _ = std::fs::remove_file(&tmp);
-            let _ = std::fs::remove_file(sq::format::meta_path_for(&tmp));
-            let _ = std::fs::remove_file(sq::format::fmask_path_for(&tmp));
-            let _ = std::fs::remove_file(sq::format::delta_path_for(&tmp));
-            let _ = std::fs::remove_file(sq::format::prev_path_for(&tmp));
+            let _ = std::fs::remove_file(dq::format::meta_path_for(&tmp));
+            let _ = std::fs::remove_file(dq::format::fmask_path_for(&tmp));
+            let _ = std::fs::remove_file(dq::format::delta_path_for(&tmp));
+            let _ = std::fs::remove_file(dq::format::prev_path_for(&tmp));
 
             let rate = if scan.duration_ms > 0 {
                 (summary.node_count as f64 / (scan.duration_ms as f64 / 1000.0)) as u64
@@ -1129,7 +1300,7 @@ fn run() -> Result<(), String> {
             );
             println!("  Walk time:       {} ms ({} entries/sec)", scan.duration_ms, rate);
             println!(
-                "  Build + write:   {} ms ({} hot .sqi + {} cold .meta)",
+                "  Build + write:   {} ms ({} hot .dqi + {} cold .meta)",
                 build_ms,
                 format_bytes(summary.index_bytes),
                 format_bytes(summary.meta_bytes)

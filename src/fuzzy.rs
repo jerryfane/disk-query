@@ -2,12 +2,11 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use crate::delta::NodeRef;
+use crate::format::HEADER_FLAG_FMASK_V2;
 use crate::index::MmapIndex;
 
-/// Lookup table mapping every byte (case-folded ASCII) to a bit position in `0..64`.
-/// Guarantees zero false negatives for both ASCII and UTF-8 bytes while maximizing
-/// bitmask selectivity across filenames.
-const CHAR_BIT_TABLE: [u8; 256] = {
+/// Legacy v1 lookup table mapping every byte (case-folded ASCII) to a bit position in `0..64`.
+const CHAR_BIT_TABLE_V1: [u8; 256] = {
     let mut t = [0u8; 256];
     let mut i = 0usize;
     while i < 256 {
@@ -33,12 +32,107 @@ const CHAR_BIT_TABLE: [u8; 256] = {
     t
 };
 
-/// Compute the 64-bit case-insensitive character-presence bitmask for a byte slice.
+/// v2 bitmask layout (64 bits, zero extra disk/RAM):
+/// - Bits  0..26: case-folded `a..=z`
+/// - Bits 26..36: `0..=9`
+/// - Bits 36..41: `.` `_` `-` `/` ` `
+/// - Bits 41..47: remaining punctuation / UTF-8 hashed into 6 bits
+/// - Bits 47..55: 2nd-occurrence bits for the 8 most common filename letters (`e a t s r i n o`)
+/// - Bits 55..63: unary length threshold bits (`len >= 2, 4, 6, 8, 10, 13, 16, 20`)
+/// - Bit      63: `IS_FILE` (rejects directories in the bitmask without touching `nodes[]`!)
+pub const FMASK_IS_FILE: u64 = 1u64 << 63;
+
+const CHAR_BIT_TABLE_V2: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let bit = match b {
+            b'a'..=b'z' => b - b'a',
+            b'A'..=b'Z' => b - b'A',
+            b'0'..=b'9' => 26 + (b - b'0'),
+            b'.' => 36,
+            b'_' => 37,
+            b'-' => 38,
+            b'/' => 39,
+            b' ' => 40,
+            _ => 41 + (b % 6),
+        };
+        t[i] = bit;
+        i += 1;
+    }
+    t
+};
+
+/// Map common letters (`e a t s r i n o`) to repeat-bit index `0..8` (bit `47 + idx`), else `0xFF`.
+const REPEAT_BIT_TABLE: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    t[b'e' as usize] = 47;
+    t[b'E' as usize] = 47;
+    t[b'a' as usize] = 48;
+    t[b'A' as usize] = 48;
+    t[b't' as usize] = 49;
+    t[b'T' as usize] = 49;
+    t[b's' as usize] = 50;
+    t[b'S' as usize] = 50;
+    t[b'r' as usize] = 51;
+    t[b'R' as usize] = 51;
+    t[b'i' as usize] = 52;
+    t[b'I' as usize] = 52;
+    t[b'n' as usize] = 53;
+    t[b'N' as usize] = 53;
+    t[b'o' as usize] = 54;
+    t[b'O' as usize] = 54;
+    t
+};
+
+const LEN_THRESHOLDS: [usize; 8] = [2, 4, 6, 8, 10, 13, 16, 20];
+
+/// Legacy v1 64-bit char-presence bitmask (kept for backwards compatibility with older `.dqi` files).
 #[inline]
 pub fn char_mask(bytes: &[u8]) -> u64 {
     let mut m = 0u64;
     for &b in bytes {
-        m |= 1u64 << CHAR_BIT_TABLE[b as usize];
+        m |= 1u64 << CHAR_BIT_TABLE_V1[b as usize];
+    }
+    m
+}
+
+/// Enhanced v2 64-bit bitmask encoding char presence + common-char repeats + unary length + `IS_FILE`.
+/// Guarantees ZERO false negatives for exact subsequence matching while filtering directories,
+/// too-short names, and single-occurrence mismatches in a single bitwise instruction.
+#[inline]
+pub fn char_mask_v2(bytes: &[u8], is_file: bool) -> u64 {
+    let mut m = 0u64;
+    for &b in bytes {
+        let cb = 1u64 << CHAR_BIT_TABLE_V2[b as usize];
+        let rep = REPEAT_BIT_TABLE[b as usize];
+        if rep != 0xFF && (m & cb) != 0 {
+            m |= 1u64 << rep;
+        }
+        m |= cb;
+    }
+    let len = bytes.len();
+    for (k, &th) in LEN_THRESHOLDS.iter().enumerate() {
+        if len >= th {
+            m |= 1u64 << (55 + k);
+        } else {
+            break;
+        }
+    }
+    if is_file {
+        m |= FMASK_IS_FILE;
+    }
+    m
+}
+
+/// Query mask for 1-typo v2 search: only character-presence bits (`0..47`), no length/repeat bits
+/// so 1-typo matching has ZERO false negatives.
+#[inline]
+fn char_mask_v2_chars_only(bytes: &[u8]) -> u64 {
+    let mut m = 0u64;
+    for &b in bytes {
+        m |= 1u64 << CHAR_BIT_TABLE_V2[b as usize];
     }
     m
 }
@@ -59,11 +153,22 @@ fn ascii_lower(b: u8) -> u8 {
 }
 
 #[inline]
+fn ascii_upper(b: u8) -> u8 {
+    if b.is_ascii_lowercase() {
+        b - 32
+    } else {
+        b
+    }
+}
+
+#[inline]
 fn is_boundary(prev: u8, cur: u8) -> bool {
     matches!(prev, b'/' | b'_' | b'-' | b'.' | b' ' | b'\\')
         || (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
         || (prev.is_ascii_alphabetic() && cur.is_ascii_digit())
 }
+
+const EXACT_SCORE_BASE: i32 = 1_000_000;
 
 /// Fast zero-typo boundary-aware fuzzy scorer for a single filename segment.
 /// Returns `Some(score)` if `query_lower` is a case-insensitive subsequence of `haystack`,
@@ -79,38 +184,56 @@ pub fn score_subsequence(query_lower: &[u8], haystack: &[u8]) -> Option<i32> {
         return None;
     }
 
-    // Fast exact case-insensitive check (massive bonus!)
-    if qlen == hlen && haystack.iter().zip(query_lower).all(|(&h, &q)| ascii_lower(h) == q) {
-        return Some(10_000 - (hlen as i32));
+    // Fast exact case-insensitive check (massive bonus strictly above all non-exact scores!)
+    if qlen == hlen {
+        for i in 0..qlen {
+            if ascii_lower(haystack[i]) != query_lower[i] {
+                return None;
+            }
+        }
+        return Some(EXACT_SCORE_BASE - (hlen as i32));
     }
 
-    // First greedy forward scan: quickly rejects non-subsequences AND finds exact substring / best alignment
-    let mut qi = 0usize;
-    let mut first_pos = 0usize;
-    let mut score = 0i32;
-    let mut streak = 0i32;
-    let mut last_match = usize::MAX;
-    let mut prev_h = b'/';
+    // SIMD jump directly to the first matching byte of query[0]
+    let q0_lo = query_lower[0];
+    let q0_hi = ascii_upper(q0_lo);
+    let first_pos = if q0_lo != q0_hi {
+        memchr::memchr2(q0_lo, q0_hi, haystack)?
+    } else {
+        memchr::memchr(q0_lo, haystack)?
+    };
+    if hlen - first_pos < qlen {
+        return None;
+    }
 
-    for (hi, &hb) in haystack.iter().enumerate() {
-        let hl = ascii_lower(hb);
-        if hl == query_lower[qi] {
-            if qi == 0 {
-                first_pos = hi;
-            }
-            let boundary = hi == 0 || is_boundary(prev_h, hb);
-            if last_match != usize::MAX && hi == last_match + 1 {
+    let first_boundary = first_pos == 0 || is_boundary(haystack[first_pos - 1], haystack[first_pos]);
+    let mut score = 10i32 + if first_boundary { if first_pos == 0 { 40 } else { 28 } } else { 0 };
+    if qlen == 1 {
+        score += if first_pos == 0 { 600 } else { 300 };
+        score -= (hlen as i32).min(120);
+        return Some(score);
+    }
+
+    let mut qi = 1usize;
+    let mut streak = 0i32;
+    let mut last_match = first_pos;
+    let mut prev_h = haystack[first_pos];
+    let mut target_q = query_lower[1];
+
+    let mut hi = first_pos + 1;
+    while hi < hlen {
+        let hb = haystack[hi];
+        if ascii_lower(hb) == target_q {
+            if hi == last_match + 1 {
                 streak += 1;
                 score += 18 + streak * 6;
             } else {
                 streak = 0;
-                if last_match != usize::MAX {
-                    let gap = (hi - last_match - 1) as i32;
-                    score -= gap.min(12) * 2;
-                }
+                let gap = (hi - last_match - 1) as i32;
+                score -= gap.min(12) * 2;
             }
-            if boundary {
-                score += if hi == 0 { 40 } else { 28 };
+            if is_boundary(prev_h, hb) {
+                score += 28;
             }
             score += 10;
             last_match = hi;
@@ -118,8 +241,13 @@ pub fn score_subsequence(query_lower: &[u8], haystack: &[u8]) -> Option<i32> {
             if qi == qlen {
                 break;
             }
+            target_q = query_lower[qi];
+        } else if (qlen - qi) > (hlen - hi - 1) {
+            // Remaining haystack bytes cannot satisfy remaining query bytes -> bail early!
+            return None;
         }
         prev_h = hb;
+        hi += 1;
     }
 
     if qi < qlen {
@@ -148,8 +276,6 @@ pub fn score_subsequence_one_typo(query_lower: &[u8], haystack: &[u8]) -> Option
     if qlen <= 2 || qlen > hlen + 1 {
         return None;
     }
-    // Check skipping at most 1 character in `query_lower` (or 1 substitution)
-    // Two-pointer scan tracking `qi_exact` (0 typos used) and `qi_typo` (1 typo used).
     let mut best0 = 0usize;
     let mut best1 = 1usize; // skipping query[0] costs 1 typo
     let mut last1 = 0usize;
@@ -165,7 +291,6 @@ pub fn score_subsequence_one_typo(query_lower: &[u8], haystack: &[u8]) -> Option
         if best0 < qlen && hl == query_lower[best0] {
             next0 = best0 + 1;
         }
-        // Transition from 0-typo state to 1-typo state by skipping query[next0] (deletion/substitution)
         if next0 + 1 > next1 {
             next1 = (next0 + 1).min(qlen);
         }
@@ -211,8 +336,9 @@ fn match_ancestors(idx: &MmapIndex, mut parent_id: u32, dir_parts_lower: &[Vec<u
 }
 
 /// Ultra-fast multi-threaded 64-bit bitmask + boundary-aware fuzzy search over `MmapIndex`.
-/// - Stage 0: Vectorizable 64-bit char-presence bitmask reject across `.fmask` mmap (95-99% rejected in ~0.3 ns/node).
-/// - Stage 1: Boundary-aware subsequence scorer ONLY on survivors.
+/// - Stage 0: Vectorizable 64-bit bitmask reject across `.fmask` mmap (char presence + repeats +
+///   length + `IS_FILE` in one bitwise check; 97-99.5% rejected without touching `nodes[]`).
+/// - Stage 1: Exact-match saturation short-circuit + SIMD `memchr2` boundary-aware scorer on survivors.
 /// - Stage 2: Thread-local Top-K min-heap (never sorts hundreds of thousands of matches).
 /// - Auto-typo mode (`max_typos == None`): tries 0-typo first; if fewer than `limit` matches found
 ///   and query length >= 4, runs a 1-typo pass to catch mistyped filenames.
@@ -243,7 +369,7 @@ pub fn fuzzy_search(
     }
     let file_part = raw_parts.last().unwrap();
     let dir_parts = &raw_parts[..raw_parts.len() - 1];
-    let q_mask = char_mask(file_part);
+    let use_v2 = (idx.header().flags & HEADER_FLAG_FMASK_V2) != 0;
 
     let threads = threads_opt
         .unwrap_or_else(|| {
@@ -253,12 +379,7 @@ pub fn fuzzy_search(
         })
         .max(1);
 
-    let allow_zero = true;
-    let exact_hits = if allow_zero {
-        run_fuzzy_pass(idx, file_part, dir_parts, q_mask, limit, files_only, 0, threads)
-    } else {
-        Vec::new()
-    };
+    let exact_hits = run_fuzzy_pass(idx, file_part, dir_parts, use_v2, limit, files_only, 0, threads);
 
     let want_typo = match max_typos {
         Some(0) => false,
@@ -270,7 +391,7 @@ pub fn fuzzy_search(
         return exact_hits;
     }
 
-    let typo_hits = run_fuzzy_pass(idx, file_part, dir_parts, q_mask, limit, files_only, 1, threads);
+    let typo_hits = run_fuzzy_pass(idx, file_part, dir_parts, use_v2, limit, files_only, 1, threads);
     if exact_hits.is_empty() {
         return typo_hits;
     }
@@ -292,7 +413,7 @@ fn run_fuzzy_pass(
     idx: &MmapIndex,
     file_part: &[u8],
     dir_parts: &[Vec<u8>],
-    q_mask: u64,
+    use_v2: bool,
     limit: usize,
     files_only: bool,
     typos: u8,
@@ -305,6 +426,19 @@ fn run_fuzzy_pass(
     let n = nodes.len();
     let n_threads = if n < 16_384 { 1 } else { threads.min(n / 4096).max(1) };
     let chunk = n.div_ceil(n_threads);
+
+    let q_mask = if use_v2 {
+        if typos == 0 {
+            char_mask_v2(file_part, files_only)
+        } else {
+            char_mask_v2_chars_only(file_part)
+        }
+    } else {
+        char_mask(file_part)
+    };
+    let qlen = file_part.len();
+    let exact_cap_score = EXACT_SCORE_BASE - (qlen as i32);
+    let no_dir_parts = dir_parts.is_empty();
 
     let partials: Vec<Vec<(i32, u32)>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(n_threads);
@@ -319,23 +453,34 @@ fn run_fuzzy_pass(
                 let mut min_score = i32::MIN;
 
                 if let Some(masks) = fmasks {
-                    // Ultra-fast bitmask-prefiltered loop (8 B/node contiguous u64 scan)
                     for i in start..end {
                         let m = masks[i];
                         if typos == 0 {
                             if (m & q_mask) != q_mask {
                                 continue;
                             }
-                        } else if (q_mask & !m).count_ones() > 1 {
-                            continue;
+                        } else {
+                            if use_v2 && files_only && (m & FMASK_IS_FILE) == 0 {
+                                continue;
+                            }
+                            if (q_mask & !m).count_ones() > 1 {
+                                continue;
+                            }
                         }
 
                         let node = &nodes[i];
-                        if files_only && !node.is_file() {
+                        if files_only && !use_v2 && !node.is_file() {
                             continue;
                         }
-                        let off = node.name_offset() as usize;
                         let len = node.name_len() as usize;
+                        // If heap is already full of exact-length matches, skip any non-exact length
+                        // without even touching `names_slab`!
+                        if typos == 0 && no_dir_parts && heap.len() == limit && min_score >= exact_cap_score - 256 {
+                            if len != qlen {
+                                continue;
+                            }
+                        }
+                        let off = node.name_offset() as usize;
                         let name = &slab[off..off + len];
 
                         let base_score = if typos == 0 {
@@ -352,11 +497,11 @@ fn run_fuzzy_pass(
                             }
                         };
 
-                        if heap.len() == limit && dir_parts.is_empty() && base_score <= min_score {
+                        if heap.len() == limit && no_dir_parts && base_score <= min_score {
                             continue;
                         }
 
-                        let total_score = if dir_parts.is_empty() {
+                        let total_score = if no_dir_parts {
                             base_score
                         } else {
                             match match_ancestors(idx, node.parent, dir_parts) {
@@ -376,29 +521,42 @@ fn run_fuzzy_pass(
                             heap.push(Reverse((total_score, i as u32)));
                             if heap.len() == limit {
                                 min_score = heap.peek().unwrap().0 .0;
+                                // Saturated with `limit` maximum-possible exact matches -> no node can beat this!
+                                if typos == 0 && no_dir_parts && min_score >= exact_cap_score {
+                                    break;
+                                }
                             }
                         } else {
                             heap.pop();
                             heap.push(Reverse((total_score, i as u32)));
                             min_score = heap.peek().unwrap().0 .0;
+                            if typos == 0 && no_dir_parts && min_score >= exact_cap_score {
+                                break;
+                            }
                         }
                     }
                 } else {
-                    // Fallback when `.fmask` sidecar is absent (older `.sqi` files)
+                    // Fallback when `.fmask` sidecar is absent (older `.dqi` files)
+                    let qm = char_mask(file_part);
                     for i in start..end {
                         let node = &nodes[i];
                         if files_only && !node.is_file() {
                             continue;
                         }
-                        let off = node.name_offset() as usize;
                         let len = node.name_len() as usize;
+                        if typos == 0 && no_dir_parts && heap.len() == limit && min_score >= exact_cap_score - 256 {
+                            if len != qlen {
+                                continue;
+                            }
+                        }
+                        let off = node.name_offset() as usize;
                         let name = &slab[off..off + len];
                         let m = char_mask(name);
                         if typos == 0 {
-                            if (m & q_mask) != q_mask {
+                            if (m & qm) != qm {
                                 continue;
                             }
-                        } else if (q_mask & !m).count_ones() > 1 {
+                        } else if (qm & !m).count_ones() > 1 {
                             continue;
                         }
                         let base_score = if typos == 0 {
@@ -414,7 +572,7 @@ fn run_fuzzy_pass(
                                 None => continue,
                             }
                         };
-                        let total_score = if dir_parts.is_empty() {
+                        let total_score = if no_dir_parts {
                             base_score
                         } else {
                             match match_ancestors(idx, node.parent, dir_parts) {
@@ -432,11 +590,17 @@ fn run_fuzzy_pass(
                             heap.push(Reverse((total_score, i as u32)));
                             if heap.len() == limit {
                                 min_score = heap.peek().unwrap().0 .0;
+                                if typos == 0 && no_dir_parts && min_score >= exact_cap_score {
+                                    break;
+                                }
                             }
                         } else {
                             heap.pop();
                             heap.push(Reverse((total_score, i as u32)));
                             min_score = heap.peek().unwrap().0 .0;
+                            if typos == 0 && no_dir_parts && min_score >= exact_cap_score {
+                                break;
+                            }
                         }
                     }
                 }
@@ -462,16 +626,17 @@ fn run_fuzzy_pass(
 
     // Also include live `.delta` overlay nodes
     if let Some(ov) = idx.overlay() {
+        let qm = char_mask(file_part);
         for (oid, on) in ov.overlay_nodes.iter().enumerate() {
             if files_only && !on.is_file() {
                 continue;
             }
             let m = char_mask(&on.name);
             if typos == 0 {
-                if (m & q_mask) != q_mask {
+                if (m & qm) != qm {
                     continue;
                 }
-            } else if (q_mask & !m).count_ones() > 1 {
+            } else if (qm & !m).count_ones() > 1 {
                 continue;
             }
             let base_score = if typos == 0 {

@@ -1,11 +1,15 @@
 [package]
-name = "sq"
+name = "disk-query"
 version = "0.1.0"
 edition = "2021"
-description = "Ultra-fast full-disk file tree indexer with zero-copy mmap queries and incremental delta updates"
+description = "Disk Query (dq) — fast full-disk & Git file tree indexer with instant queries, fuzzy search, content grep, and snapshot diffs"
+
+[lib]
+name = "dq"
+path = "src/lib.rs"
 
 [[bin]]
-name = "sq"
+name = "dq"
 path = "src/main.rs"
 
 [dependencies]

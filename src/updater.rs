@@ -34,7 +34,7 @@ pub struct UpdateStats {
 }
 
 /// Apply dirty directory events into the lightweight `<index>.delta` overlay sidecar in
-/// O(changed_dirs) time — keeping the base `SQI2` index 100% immutable!
+/// O(changed_dirs) time — keeping the base `DQI2` index 100% immutable!
 /// Even on a 26M+ node disk, adding/modifying/deleting files writes only a few KB and
 /// completes in milliseconds. Auto-compacts only if the delta grows very large.
 pub fn apply_delta_update(
@@ -464,7 +464,7 @@ pub fn apply_delta_update(
     Ok(stats)
 }
 
-/// Compact `base .sqi + .delta` into a fresh, clean, pre-sorted `SQI2` index and delete `.delta`.
+/// Compact `base .dqi + .delta` into a fresh, clean, pre-sorted `DQI2` index and delete `.delta`.
 pub fn compact_index(index_path: &Path) -> io::Result<BuildSummary> {
     let start = Instant::now();
     let idx = MmapIndex::open(index_path)?;

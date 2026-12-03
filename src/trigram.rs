@@ -14,14 +14,13 @@ use crate::delta::NodeRef;
 use crate::format::{align_up_64, trigram_path_for};
 use crate::index::MmapIndex;
 
-pub const TRIGRAM_MAGIC: [u8; 8] = *b"SQT2\0\0\0\0";
+pub const TRIGRAM_MAGIC: [u8; 8] = *b"DQT2\0\0\0\0";
 pub const TRIGRAM_VERSION: u32 = 2;
 /// Group 16 BFS-adjacent sibling files per posting block -> cuts trigram index size by 6x-10x
-/// (~1-4% of raw source size instead of ~20-25%) while still narrowing 100k files to ~16-64 files!
+/// (~4-5% of raw source size instead of ~20-25%) while narrowing 100k files to ~16-64 files!
 pub const BLOCK_SHIFT: u32 = 4;
 pub const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
-/// Drop only truly ubiquitous stop-trigrams appearing in >75% of 16-file blocks
-/// (keeps code trigrams like "blo", "ock", "des", "pay" selective while staying ~4-6% of source size).
+/// Drop only truly ubiquitous stop-trigrams appearing in >75% of 16-file blocks.
 const MAX_BLOCK_FREQ_NUM: usize = 3;
 const MAX_BLOCK_FREQ_DEN: usize = 4;
 const MAX_INDEXED_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -35,7 +34,7 @@ pub struct TrigramHeader {
     pub doc_count: u32,
     pub block_count: u32,
     pub trigram_count: u32,
-    pub _pad: u32,
+    pub valid_doc_count: u32,
     pub docs_offset: u64,
     pub keys_offset: u64,
     pub offsets_offset: u64,
@@ -85,6 +84,50 @@ fn ascii_lower(b: u8) -> u8 {
 #[inline]
 fn is_whitespace(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Fast single-syscall file reader when expected file size is known from `.dqi` mmap.
+/// Avoids `fstat()` + redundant 2nd EOF `read()` syscall inside `File::read_to_end`.
+#[inline]
+fn read_file_fast(path: &Path, expected_size: usize, buf: &mut Vec<u8>) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    buf.clear();
+    if expected_size > 0 && expected_size <= MAX_INDEXED_FILE_BYTES as usize {
+        buf.reserve(expected_size + 1);
+        // SAFETY: we only read into the spare buffer up to `expected_size + 1` and immediately set_len(n).
+        let cap_slice = unsafe {
+            slice::from_raw_parts_mut(buf.as_mut_ptr(), expected_size + 1)
+        };
+        let mut total = 0usize;
+        loop {
+            match f.read(&mut cap_slice[total..]) {
+                Ok(0) => {
+                    unsafe { buf.set_len(total) };
+                    return total > 0;
+                }
+                Ok(n) => {
+                    total += n;
+                    if total <= expected_size {
+                        // Common case: entire file fit in one read() with 1 byte slack -> EOF confirmed if < expected_size + 1
+                        if total == expected_size {
+                            // Verify exact fit without extra alloc; rare growth handled below
+                            unsafe { buf.set_len(total) };
+                            return true;
+                        }
+                    } else {
+                        // File grew since scan -> finish with read_to_end
+                        unsafe { buf.set_len(total) };
+                        return f.read_to_end(buf).is_ok() && !buf.is_empty();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+    }
+    f.read_to_end(buf).is_ok() && !buf.is_empty()
 }
 
 /// Fast O(1) extension filter to skip obvious binary/generated artifacts before even opening them.
@@ -157,7 +200,7 @@ pub fn is_likely_binary_name(name: &[u8]) -> bool {
             | b"ttf"
             | b"otf"
             | b"eot"
-            | b"sqi"
+            | b"dqi"
             | b"meta"
             | b"fmask"
             | b"trigram"
@@ -203,10 +246,9 @@ fn decode_posting_list(slice: &[u8], out: &mut Vec<u32>) {
     }
 }
 
-/// Extract case-folded 24-bit trigrams from a text buffer, skipping pure-whitespace trigrams
-/// (`"   "`, `"\n  "`) which carry zero search selectivity.
+/// Extract case-folded 24-bit trigrams from a query string into a HashSet.
 #[inline]
-fn extract_trigrams(bytes: &[u8], seen: &mut FxHashSet<u32>) {
+fn extract_query_trigrams(bytes: &[u8], seen: &mut FxHashSet<u32>) {
     if bytes.len() < 3 {
         return;
     }
@@ -223,8 +265,83 @@ fn extract_trigrams(bytes: &[u8], seen: &mut FxHashSet<u32>) {
     }
 }
 
-/// Build an ultra-compact 16-file BFS-block inverted trigram sidecar (`<index>.trigram`, `SQT2`)
-/// over all non-binary text files in `idx`. Typically ~1-4% of raw source size!
+/// L2-cache-resident 256 KiB ASCII trigram bitset (`2^21` bits = `32,768` u64s) + sparse UTF-8
+/// fallback set. Eliminates `FxHashSet::insert` hashing for 99.99% of source code bytes and clears
+/// ONLY touched words per block (zero `memset`).
+struct FastTrigramSet {
+    ascii_bits: Vec<u64>,
+    ascii_list: Vec<u32>,
+    utf8_extra: FxHashSet<u32>,
+}
+
+impl FastTrigramSet {
+    fn new() -> Self {
+        Self {
+            ascii_bits: vec![0u64; 1 << 15], // 32,768 * 8 = 256 KiB (fits in L2 cache!)
+            ascii_list: Vec::with_capacity(4096),
+            utf8_extra: FxHashSet::default(),
+        }
+    }
+
+    #[inline]
+    fn extract(&mut self, bytes: &[u8]) {
+        if bytes.len() < 3 {
+            return;
+        }
+        let bits = self.ascii_bits.as_mut_slice();
+        let list = &mut self.ascii_list;
+        let utf8 = &mut self.utf8_extra;
+
+        let mut b0 = ascii_lower(bytes[0]);
+        let mut b1 = ascii_lower(bytes[1]);
+        for &raw in &bytes[2..] {
+            let b2 = ascii_lower(raw);
+            if ((b0 | b1 | b2) & 0x80) == 0 {
+                if !(is_whitespace(b0) && is_whitespace(b1) && is_whitespace(b2)) {
+                    let idx = ((b0 as usize) << 14) | ((b1 as usize) << 7) | (b2 as usize);
+                    let w = idx >> 6;
+                    let mask = 1u64 << (idx & 63);
+                    // SAFETY: idx < 2^21 -> w < 32768 == bits.len()
+                    let word = unsafe { bits.get_unchecked_mut(w) };
+                    if (*word & mask) == 0 {
+                        *word |= mask;
+                        list.push(((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32));
+                    }
+                }
+            } else {
+                let tri = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+                utf8.insert(tri);
+            }
+            b0 = b1;
+            b1 = b2;
+        }
+    }
+
+    /// Take all unique trigrams collected in this block and reset ONLY touched bitset words!
+    #[inline]
+    fn take_and_clear(&mut self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.ascii_list.len() + self.utf8_extra.len());
+        let bits = self.ascii_bits.as_mut_slice();
+        for &tri in &self.ascii_list {
+            let b0 = ((tri >> 16) & 0x7F) as usize;
+            let b1 = ((tri >> 8) & 0x7F) as usize;
+            let b2 = (tri & 0x7F) as usize;
+            let idx = (b0 << 14) | (b1 << 7) | b2;
+            unsafe {
+                *bits.get_unchecked_mut(idx >> 6) = 0;
+            }
+            out.push(tri);
+        }
+        self.ascii_list.clear();
+        if !self.utf8_extra.is_empty() {
+            out.extend(self.utf8_extra.drain());
+        }
+        out
+    }
+}
+
+/// Build an ultra-compact 16-file BFS-block inverted trigram sidecar (`<index>.trigram`, `DQT2`)
+/// over all non-binary text files in `idx`. Typically ~4-5% of raw source size!
 pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<TrigramBuildStats> {
     let start = Instant::now();
     let nodes = idx.nodes();
@@ -248,8 +365,7 @@ pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<Trigra
     let total_cand = candidate_ids.len();
     let total_blocks_est = total_cand.div_ceil(BLOCK_SIZE);
 
-    // 2. Process in 16-file blocks in parallel: read text, skip NUL-byte binaries,
-    //    union trigrams per 16-file block -> 6x-10x fewer postings!
+    // 2. Process in 16-file blocks in parallel using L2-resident 256 KiB bitset per worker!
     let next_block = AtomicUsize::new(0);
     let source_bytes_acc = AtomicUsize::new(0);
     let valid_docs_per_block: Mutex<Vec<(usize, Vec<u32>, Vec<u32>)>> =
@@ -264,8 +380,7 @@ pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<Trigra
 
             s.spawn(move || {
                 let mut file_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
-                let mut block_trigrams: FxHashSet<u32> = FxHashSet::default();
-                block_trigrams.reserve(2048);
+                let mut tri_set = FastTrigramSet::new();
                 let mut local_blocks: Vec<(usize, Vec<u32>, Vec<u32>)> = Vec::new();
                 let mut local_bytes = 0usize;
 
@@ -276,31 +391,28 @@ pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<Trigra
                         break;
                     }
                     let end_idx = (start_idx + BLOCK_SIZE).min(cand_ref.len());
-                    block_trigrams.clear();
                     let mut block_docs = Vec::with_capacity(end_idx - start_idx);
 
                     for &nid in &cand_ref[start_idx..end_idx] {
+                        let expected_sz = nodes[nid as usize].size as usize;
                         let full_path = idx.full_path(NodeRef::Base(nid));
-                        let Ok(mut f) = File::open(&full_path) else {
-                            continue;
-                        };
-                        file_buf.clear();
-                        if f.read_to_end(&mut file_buf).is_err() || file_buf.is_empty() {
+                        if !read_file_fast(&full_path, expected_sz, &mut file_buf) {
                             continue;
                         }
-                        // Skip binary files containing NUL byte in first 8 KiB
                         let probe_len = file_buf.len().min(8192);
                         if memchr::memchr(0, &file_buf[..probe_len]).is_some() {
                             continue;
                         }
                         local_bytes += file_buf.len();
-                        extract_trigrams(&file_buf, &mut block_trigrams);
+                        tri_set.extract(&file_buf);
                         block_docs.push(nid);
                     }
 
                     if !block_docs.is_empty() {
-                        let tris: Vec<u32> = block_trigrams.iter().copied().collect();
+                        let tris = tri_set.take_and_clear();
                         local_blocks.push((bi, block_docs, tris));
+                    } else {
+                        let _ = tri_set.take_and_clear();
                     }
                 }
 
@@ -315,23 +427,17 @@ pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<Trigra
     let mut raw_blocks = valid_docs_per_block.into_inner().unwrap();
     raw_blocks.sort_unstable_by_key(|(bi, _, _)| *bi);
 
-    // Pack valid docs densely so block `b` covers `docs[b*BLOCK_SIZE .. min((b+1)*BLOCK_SIZE, docs.len())]`.
-    // Each valid non-empty block is padded or re-indexed by actual `doc_id` -> simplest & exact:
-    // store `docs` with fixed stride BLOCK_SIZE? Even cleaner: store `doc_node_ids` padded with NO_NODE
-    // per block OR simply track `block_id` sequentially and store exact `doc_node_ids` padded to BLOCK_SIZE!
-    // Padding at most 15 u32s per sparse block is negligible and keeps `block_id * BLOCK_SIZE` O(1)!
     let block_count = raw_blocks.len();
     let mut doc_node_ids: Vec<u32> = Vec::with_capacity(block_count * BLOCK_SIZE);
     let mut docs_indexed = 0usize;
-    let mut total_pairs = 0usize;
-    for (_, ref docs, ref tris) in &raw_blocks {
-        docs_indexed += docs.len();
-        total_pairs += tris.len();
-    }
 
-    // Collect (trigram, block_id) pairs and sort by (trigram, block_id)
-    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(total_pairs);
+    // 3. Partition `(trigram, dense_block_id)` into 129 monotonic buckets by first byte `(tri >> 16).min(128)`
+    //    so all sorting & delta-varint encoding runs in PARALLEL across `n_threads`!
+    const NUM_BUCKETS: usize = 129;
+    let mut buckets: Vec<Vec<(u32, u32)>> = (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
+
     for (dense_bi, (_, docs, tris)) in raw_blocks.into_iter().enumerate() {
+        docs_indexed += docs.len();
         for &d in &docs {
             doc_node_ids.push(d);
         }
@@ -340,46 +446,148 @@ pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<Trigra
         }
         let b32 = dense_bi as u32;
         for t in tris {
-            pairs.push((t, b32));
+            let bi = ((t >> 16) as usize).min(NUM_BUCKETS - 1);
+            buckets[bi].push((t, b32));
         }
     }
 
-    pairs.sort_unstable();
-
-    // Build delta-varint posting lists, dropping ultra-common stop-trigrams (>30% of blocks)
     let max_df = ((block_count * MAX_BLOCK_FREQ_NUM) / MAX_BLOCK_FREQ_DEN).max(16);
-    let mut keys: Vec<u32> = Vec::with_capacity(65_536);
-    let mut offsets: Vec<u64> = Vec::with_capacity(65_537);
-    let mut postings: Vec<u8> = Vec::with_capacity(pairs.len() * 2);
+
+    struct EncodedBucket {
+        keys: Vec<u32>,
+        rel_offsets: Vec<u64>,
+        postings: Vec<u8>,
+        dropped: usize,
+    }
+
+    let encoded_buckets: Vec<EncodedBucket> = if block_count >= 16 && n_threads > 1 {
+        let next_b = AtomicUsize::new(0);
+        let mut results: Vec<Option<EncodedBucket>> = (0..NUM_BUCKETS).map(|_| None).collect();
+        let results_mutex = Mutex::new(&mut results);
+        let buckets_ref = &mut buckets;
+
+        // Take ownership of bucket Vecs via Mutex<Vec<Option<Vec<(u32, u32)>>>>? Even cleaner: swap!
+        let owned_buckets: Vec<Mutex<Vec<(u32, u32)>>> =
+            buckets_ref.drain(..).map(Mutex::new).collect();
+        let workers = n_threads.min(NUM_BUCKETS);
+
+        std::thread::scope(|s| {
+            let owned_ref = &owned_buckets;
+            let next_ref = &next_b;
+            let res_ref = &results_mutex;
+            for _ in 0..workers {
+                s.spawn(move || loop {
+                    let b = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if b >= NUM_BUCKETS {
+                        break;
+                    }
+                    let mut pairs = std::mem::take(&mut *owned_ref[b].lock().unwrap());
+                    if pairs.is_empty() {
+                        continue;
+                    }
+                    pairs.sort_unstable();
+                    let mut b_keys = Vec::with_capacity(pairs.len() / 8 + 16);
+                    let mut b_offs = Vec::with_capacity(pairs.len() / 8 + 16);
+                    let mut b_post = Vec::with_capacity(pairs.len() * 2);
+                    let mut b_drop = 0usize;
+
+                    let mut i = 0usize;
+                    while i < pairs.len() {
+                        let tri = pairs[i].0;
+                        let mut j = i + 1;
+                        while j < pairs.len() && pairs[j].0 == tri {
+                            j += 1;
+                        }
+                        let df = j - i;
+                        if block_count >= 64 && df > max_df {
+                            b_keys.push(tri);
+                            b_offs.push(b_post.len() as u64);
+                            b_drop += 1;
+                            i = j;
+                            continue;
+                        }
+                        b_keys.push(tri);
+                        b_offs.push(b_post.len() as u64);
+                        let mut prev = 0u32;
+                        for (k, &(_, bid)) in pairs[i..j].iter().enumerate() {
+                            let delta = if k == 0 { bid } else { bid - prev };
+                            encode_varint(delta, &mut b_post);
+                            prev = bid;
+                        }
+                        i = j;
+                    }
+                    res_ref.lock().unwrap()[b] = Some(EncodedBucket {
+                        keys: b_keys,
+                        rel_offsets: b_offs,
+                        postings: b_post,
+                        dropped: b_drop,
+                    });
+                });
+            }
+        });
+        drop(owned_buckets);
+        results.into_iter().flatten().collect()
+    } else {
+        let mut out = Vec::new();
+        for mut pairs in buckets {
+            if pairs.is_empty() {
+                continue;
+            }
+            pairs.sort_unstable();
+            let mut b_keys = Vec::new();
+            let mut b_offs = Vec::new();
+            let mut b_post = Vec::new();
+            let mut b_drop = 0usize;
+            let mut i = 0usize;
+            while i < pairs.len() {
+                let tri = pairs[i].0;
+                let mut j = i + 1;
+                while j < pairs.len() && pairs[j].0 == tri {
+                    j += 1;
+                }
+                let df = j - i;
+                if block_count >= 64 && df > max_df {
+                    b_keys.push(tri);
+                    b_offs.push(b_post.len() as u64);
+                    b_drop += 1;
+                    i = j;
+                    continue;
+                }
+                b_keys.push(tri);
+                b_offs.push(b_post.len() as u64);
+                let mut prev = 0u32;
+                for (k, &(_, bid)) in pairs[i..j].iter().enumerate() {
+                    let delta = if k == 0 { bid } else { bid - prev };
+                    encode_varint(delta, &mut b_post);
+                    prev = bid;
+                }
+                i = j;
+            }
+            out.push(EncodedBucket {
+                keys: b_keys,
+                rel_offsets: b_offs,
+                postings: b_post,
+                dropped: b_drop,
+            });
+        }
+        out
+    };
+
+    let total_keys: usize = encoded_buckets.iter().map(|b| b.keys.len()).sum();
+    let total_post_bytes: usize = encoded_buckets.iter().map(|b| b.postings.len()).sum();
+    let mut keys: Vec<u32> = Vec::with_capacity(total_keys);
+    let mut offsets: Vec<u64> = Vec::with_capacity(total_keys + 1);
+    let mut postings: Vec<u8> = Vec::with_capacity(total_post_bytes);
     let mut dropped_stop = 0usize;
 
-    let mut i = 0usize;
-    while i < pairs.len() {
-        let tri = pairs[i].0;
-        let mut j = i + 1;
-        while j < pairs.len() && pairs[j].0 == tri {
-            j += 1;
+    for b in encoded_buckets {
+        let base_off = postings.len() as u64;
+        keys.extend_from_slice(&b.keys);
+        for ro in b.rel_offsets {
+            offsets.push(base_off + ro);
         }
-        let df = j - i;
-        if block_count >= 64 && df > max_df {
-            // Keep key with an empty sentinel posting slice (s == e) so candidate_nodes
-            // distinguishes pruned stop-trigrams from genuinely absent trigrams (zero false negatives!).
-            keys.push(tri);
-            offsets.push(postings.len() as u64);
-            dropped_stop += 1;
-            i = j;
-            continue;
-        }
-
-        keys.push(tri);
-        offsets.push(postings.len() as u64);
-        let mut prev = 0u32;
-        for (k, &(_, bid)) in pairs[i..j].iter().enumerate() {
-            let delta = if k == 0 { bid } else { bid - prev };
-            encode_varint(delta, &mut postings);
-            prev = bid;
-        }
-        i = j;
+        postings.extend_from_slice(&b.postings);
+        dropped_stop += b.dropped;
     }
     offsets.push(postings.len() as u64);
 
@@ -410,7 +618,7 @@ pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<Trigra
         doc_count: doc_node_ids.len() as u32,
         block_count: block_count as u32,
         trigram_count: keys.len() as u32,
-        _pad: 0,
+        valid_doc_count: docs_indexed as u32,
         docs_offset,
         keys_offset,
         offsets_offset,
@@ -465,7 +673,7 @@ pub fn build_trigram_index(idx: &MmapIndex, threads: usize) -> io::Result<Trigra
     })
 }
 
-/// Zero-copy `mmap` reader for `<index>.trigram` (`SQT2`).
+/// Zero-copy `mmap` reader for `<index>.trigram` (`DQT2`).
 pub struct MmapTrigram {
     mmap: Mmap,
     header: TrigramHeader,
@@ -480,7 +688,7 @@ impl MmapTrigram {
         }
         let header = unsafe { *(mmap.as_ptr() as *const TrigramHeader) };
         if header.magic != TRIGRAM_MAGIC || header.version != TRIGRAM_VERSION {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid SQT2 trigram magic"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid DQT2 trigram magic"));
         }
         Ok(Self { mmap, header })
     }
@@ -525,7 +733,7 @@ impl MmapTrigram {
         &self.mmap[self.header.postings_offset as usize..]
     }
 
-    /// Return the candidate `sqi` node IDs matching all selective trigrams in `pattern`,
+    /// Return the candidate `dqi` node IDs matching all selective trigrams in `pattern`,
     /// or `None` if all query trigrams were pruned stop-trigrams (caller falls back to full scan).
     pub fn candidate_nodes(&self, pattern: &str) -> Option<Vec<u32>> {
         let pb = pattern.as_bytes();
@@ -533,7 +741,7 @@ impl MmapTrigram {
             return None;
         }
         let mut qtris: FxHashSet<u32> = FxHashSet::default();
-        extract_trigrams(pb, &mut qtris);
+        extract_query_trigrams(pb, &mut qtris);
         if qtris.is_empty() {
             return None;
         }
@@ -542,15 +750,6 @@ impl MmapTrigram {
         let offsets = self.offsets();
         let blob = self.postings_blob();
 
-        // Look up each query trigram.
-        // Note: if a trigram was NOT found, it could EITHER be absent from the corpus OR a dropped stop-trigram.
-        // Wait: to be 100% zero-false-negative when stop-trigrams are dropped, we MUST distinguish them!
-        // Let's check: any trigram NOT in keys[] when stop-trigrams exist could be a dropped stop-trigram
-        // UNLESS we store stop-trigrams with a sentinel offset (or only intersect found trigrams when
-        // non-stop trigrams exist)!
-        // Actually: storing empty/found check — wait: if we simply collect all PRESENT trigrams and intersect
-        // them, what if a genuinely absent trigram was skipped? If ZERO trigrams are found in keys[], we can
-        // return empty ONLY if we distinguish stop-trigrams! Let's handle that cleanly right below.
         let mut found: Vec<(usize, &[u8])> = Vec::with_capacity(qtris.len());
         let mut missing = 0usize;
         for tri in qtris {
@@ -559,7 +758,6 @@ impl MmapTrigram {
                     let s = offsets[pos] as usize;
                     let e = offsets[pos + 1] as usize;
                     if s == e {
-                        // Sentinel empty slice = dropped stop-trigram -> skip!
                         continue;
                     }
                     found.push((e - s, &blob[s..e]));
@@ -570,16 +768,13 @@ impl MmapTrigram {
             }
         }
 
-        // Any trigram truly absent from `keys[]` guarantees ZERO matches in the corpus!
         if missing > 0 {
             return Some(Vec::new());
         }
         if found.is_empty() {
-            // Every query trigram was a dropped stop-trigram -> fallback to full scan
             return None;
         }
 
-        // Intersect rarest posting lists first!
         found.sort_unstable_by_key(|(len, _)| *len);
         let mut acc = Vec::new();
         decode_posting_list(found[0].1, &mut acc);
@@ -623,7 +818,7 @@ impl MmapTrigram {
     }
 }
 
-/// Ultra-fast content grep backed by `<index>.trigram` (`SQT2`) when available,
+/// Ultra-fast content grep backed by `<index>.trigram` (`DQT2`) when available,
 /// falling back to parallel SIMD `memmem` over all indexed text files.
 pub fn grep_index(
     idx: &MmapIndex,
@@ -643,11 +838,16 @@ pub fn grep_index(
         });
     }
 
+    let nodes = idx.nodes();
     let tri_path = trigram_path_for(idx.index_path());
     let trigram = MmapTrigram::open(&tri_path).ok();
 
     let (candidates, total_indexed_files, used_trigram_index) = if let Some(ref tri) = trigram {
-        let total = tri.docs().iter().filter(|&&d| d != crate::format::NO_NODE).count();
+        let total = if tri.header().valid_doc_count > 0 {
+            tri.header().valid_doc_count as usize
+        } else {
+            tri.docs().iter().filter(|&&d| d != crate::format::NO_NODE).count()
+        };
         match tri.candidate_nodes(pattern) {
             Some(cands) => (cands, total, true),
             None => {
@@ -661,7 +861,6 @@ pub fn grep_index(
             }
         }
     } else {
-        let nodes = idx.nodes();
         let slab = idx.names_slab();
         let mut all = Vec::new();
         for (id, n) in nodes.iter().enumerate() {
@@ -722,12 +921,9 @@ pub fn grep_index(
                         break;
                     }
                     let nid = cands_ref[ci];
+                    let expected_sz = nodes.get(nid as usize).map(|n| n.size as usize).unwrap_or(0);
                     let path = idx.full_path(NodeRef::Base(nid));
-                    let Ok(mut f) = File::open(&path) else {
-                        continue;
-                    };
-                    buf.clear();
-                    if f.read_to_end(&mut buf).is_err() || buf.is_empty() {
+                    if !read_file_fast(&path, expected_sz, &mut buf) {
                         continue;
                     }
                     if !used_trigram_index {

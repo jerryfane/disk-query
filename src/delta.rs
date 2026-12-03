@@ -15,14 +15,14 @@ pub struct DirDelta {
     pub d_dirs: i32,
 }
 
-/// Unified reference to either a node in the immutable base `.sqi` or a node in the `.delta` overlay.
+/// Unified reference to either a node in the immutable base `.dqi` or a node in the `.delta` overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NodeRef {
     Base(u32),
     Overlay(u32),
 }
 
-/// Compact per-directory patch (`SQD2`): stores ONLY the changed entries in a base directory,
+/// Compact per-directory patch (`DQD2`): stores ONLY the changed entries in a base directory,
 /// never duplicating thousands of unchanged build artifacts (e.g. `target/debug/deps`).
 #[derive(Debug, Clone, Default)]
 pub struct DirPatch {
@@ -65,7 +65,7 @@ impl OverlayNode {
     }
 }
 
-/// Compact sidecar delta overlay (`<index>.delta`, format `SQD2`).
+/// Compact sidecar delta overlay (`<index>.delta`, format `DQD2`).
 /// Stores ONLY `+added / -removed` per-directory patches instead of full child lists,
 /// keeping `.delta` tiny even during massive Rust/C++/monorepo builds.
 #[derive(Debug, Clone)]

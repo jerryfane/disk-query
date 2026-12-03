@@ -7,10 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::format::{
     align_up_64, delta_path_for, fmask_path_for, meta_path_for, prev_path_for, DirRecord,
-    FileHeader, MetaRecord, NodeRecord, FLAG_KIND_MASK, HEADER_FLAG_NUL_DELIM_NAMES,
+    FileHeader, MetaRecord, NodeRecord, FLAG_KIND_MASK, HEADER_FLAG_FMASK_V2,
+    HEADER_FLAG_HAS_COW_BIT, HEADER_FLAG_HAS_MULTILINK, HEADER_FLAG_NUL_DELIM_NAMES,
     HEADER_FLAG_ONE_FS, KIND_DIR, KIND_FILE, MAGIC, NO_NODE, VERSION,
 };
-use crate::fuzzy::char_mask;
+use crate::fuzzy::char_mask_v2;
 use crate::scanner::{unpack_ref, ScanResult, ROOT_REF};
 
 pub struct BuildSummary {
@@ -24,7 +25,7 @@ pub struct BuildSummary {
     pub meta_bytes: u64,
 }
 
-/// Convert a parallel `ScanResult` into a compact `SQI2` binary index:
+/// Convert a parallel `ScanResult` into a compact `DQI2` binary index:
 /// - 32-byte `NodeRecord[]` (2 nodes per cache line)
 /// - 16-byte `DirRecord[]` (directories only)
 /// - NUL-delimited `names[]` slab (flat SIMD `find`)
@@ -292,7 +293,13 @@ pub fn build_and_write_index(
     }
 
     let root_bytes = scan.root_path.as_os_str().as_bytes();
-    let mut header_flags = HEADER_FLAG_NUL_DELIM_NAMES;
+    let mut header_flags = HEADER_FLAG_NUL_DELIM_NAMES | HEADER_FLAG_FMASK_V2;
+    if scan.has_multilink {
+        header_flags |= HEADER_FLAG_HAS_MULTILINK;
+    }
+    if scan.has_cow_bit {
+        header_flags |= HEADER_FLAG_HAS_COW_BIT;
+    }
     if scan.one_file_system {
         header_flags |= HEADER_FLAG_ONE_FS;
     }
@@ -336,7 +343,7 @@ pub fn build_and_write_index(
     })
 }
 
-/// Write `SQI2` main index and `.meta` sidecar in parallel, atomically swapping both.
+/// Write `DQI2` main index and `.meta` sidecar in parallel, atomically swapping both.
 #[allow(clippy::too_many_arguments)]
 pub fn write_raw_index_v2(
     out_path: &Path,
@@ -372,7 +379,7 @@ pub fn write_raw_index_v2(
     let header = FileHeader {
         magic: MAGIC,
         version: VERSION,
-        flags,
+        flags: flags | HEADER_FLAG_FMASK_V2,
         node_count: nodes.len() as u64,
         dir_count: dirs.len() as u64,
         root_path_offset,
@@ -390,7 +397,7 @@ pub fn write_raw_index_v2(
 
     let meta_path = meta_path_for(out_path);
     let fmask_path = fmask_path_for(out_path);
-    let tmp_main = out_path.with_extension(format!("sqi.tmp.{}", std::process::id()));
+    let tmp_main = out_path.with_extension(format!("dqi.tmp.{}", std::process::id()));
     let tmp_meta = meta_path.with_extension(format!("meta.tmp.{}", std::process::id()));
     let tmp_fmask = fmask_path.with_extension(format!("fmask.tmp.{}", std::process::id()));
 
@@ -414,7 +421,7 @@ pub fn write_raw_index_v2(
             for n in nodes {
                 let off = n.name_offset() as usize;
                 let len = n.name_len() as usize;
-                masks.push(char_mask(&names[off..off + len]));
+                masks.push(char_mask_v2(&names[off..off + len], n.is_file()));
             }
             let mut f = File::create(&tmp_fmask)?;
             let raw = unsafe {
@@ -474,7 +481,7 @@ pub fn write_raw_index_v2(
     let meta_bytes = meta_res?;
     fmask_res?;
 
-    // Rotate any existing `.sqi` (+ `.meta`) to `<index>.prev` so `sq diff` works immediately!
+    // Rotate any existing `.dqi` (+ `.meta`) to `<index>.prev` so `dq diff` works immediately!
     if out_path.exists() {
         let prev_main = prev_path_for(out_path);
         let prev_meta = meta_path_for(&prev_main);

@@ -2,15 +2,15 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
-use sq::builder::build_and_write_index;
-use sq::delta::NodeRef;
-use sq::format::delta_path_for;
-use sq::index::MmapIndex;
-use sq::scanner::{scan_tree, ScanOptions};
-use sq::updater::{apply_delta_update, compact_index, DirtyEvent};
+use dq::builder::build_and_write_index;
+use dq::delta::NodeRef;
+use dq::format::delta_path_for;
+use dq::index::MmapIndex;
+use dq::scanner::{scan_tree, ScanOptions};
+use dq::updater::{apply_delta_update, compact_index, DirtyEvent};
 
 #[test]
-fn sqi2_scan_delta_overlay_queries_and_compaction() {
+fn dqi2_scan_delta_overlay_queries_and_compaction() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("workspace");
     fs::create_dir_all(root.join("alpha/nested")).unwrap();
@@ -27,7 +27,7 @@ fn sqi2_scan_delta_overlay_queries_and_compaction() {
     // Hardlink test: total apparent size must NOT double-count a.bin!
     fs::hard_link(root.join("alpha/a.bin"), root.join("beta/a_hardlink.bin")).unwrap();
 
-    let idx_path = tmp.path().join("test.sqi");
+    let idx_path = tmp.path().join("test.dqi");
     let opts = ScanOptions {
         threads: 4,
         ..ScanOptions::default()
@@ -39,7 +39,7 @@ fn sqi2_scan_delta_overlay_queries_and_compaction() {
     assert_eq!(summary.total_files, 4);
     assert_eq!(summary.total_dirs, 4);
 
-    // Zero-copy SQI2 mmap verification
+    // Zero-copy DQI2 mmap verification
     let idx = MmapIndex::open(&idx_path).unwrap();
     assert_eq!(idx.effective_last_event_id(), 42);
     assert!(idx.overlay().is_none());
@@ -55,7 +55,7 @@ fn sqi2_scan_delta_overlay_queries_and_compaction() {
     assert_eq!(idx.name_bytes(hits[0]), b"deep.bin");
     drop(idx);
 
-    // Structural + size mutations -> applied ONLY to tiny `.delta` sidecar (base `.sqi` immutable!)
+    // Structural + size mutations -> applied ONLY to tiny `.delta` sidecar (base `.dqi` immutable!)
     let base_mtime_before = fs::metadata(&idx_path).unwrap().modified().unwrap();
     write_bytes(root.join("beta/b.bin"), 50_000); // +40k
     fs::create_dir_all(root.join("beta/gamma")).unwrap();
@@ -76,7 +76,7 @@ fn sqi2_scan_delta_overlay_queries_and_compaction() {
     assert_eq!(stats.dirty_dirs_processed, 2);
     assert!(stats.delta_bytes > 0);
     assert!(delta_path_for(&idx_path).exists());
-    // Base `.sqi` was NEVER rewritten!
+    // Base `.dqi` was NEVER rewritten!
     assert_eq!(fs::metadata(&idx_path).unwrap().modified().unwrap(), base_mtime_before);
 
     // Verify queries seamlessly reflect base + delta overlay!
@@ -99,7 +99,7 @@ fn sqi2_scan_delta_overlay_queries_and_compaction() {
     assert_eq!(idx2.find("deep", NodeRef::Base(0), 0, 10, true, false).len(), 0);
     drop(idx2);
 
-    // Now compact base + delta into clean SQI2 and verify `.delta` disappears!
+    // Now compact base + delta into clean DQI2 and verify `.delta` disappears!
     let compacted = compact_index(&idx_path).unwrap();
     assert_eq!(compacted.total_size, 290_000);
     assert!(!delta_path_for(&idx_path).exists());
@@ -115,14 +115,14 @@ fn sqi2_scan_delta_overlay_queries_and_compaction() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_fsevents_delta_overlay_catchup() {
-    use sq::watch::{current_journal_cursor, update_once};
+    use dq::watch::{current_journal_cursor, update_once};
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("fsevents_delta");
     fs::create_dir_all(root.join("sub")).unwrap();
     fs::write(root.join("sub/initial.bin"), vec![1u8; 16_384]).unwrap();
 
-    let idx_path = tmp.path().join("fs.sqi");
+    let idx_path = tmp.path().join("fs.dqi");
     let opts = ScanOptions {
         threads: 4,
         ..ScanOptions::default()
@@ -149,9 +149,9 @@ fn macos_fsevents_delta_overlay_catchup() {
 
 #[test]
 fn fuzzy_private_skip_reclaim_diff_and_stale() {
-    use sq::analytics::{diff_indexes, find_stale_folders, true_reclaimable};
-    use sq::format::prev_path_for;
-    use sq::fuzzy::fuzzy_search;
+    use dq::analytics::{diff_indexes, find_stale_folders, true_reclaimable};
+    use dq::format::prev_path_for;
+    use dq::fuzzy::fuzzy_search;
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("srv");
@@ -167,7 +167,7 @@ fn fuzzy_private_skip_reclaim_diff_and_stale() {
     fs::hard_link(root.join("cache_a/shared.bin"), root.join("cache_b/shared.bin")).unwrap();
     fs::write(root.join("src/engine/main_loop.rs"), b"fn main_loop() {}\n").unwrap();
 
-    let idx_path = tmp.path().join("srv.sqi");
+    let idx_path = tmp.path().join("srv.dqi");
     let opts = ScanOptions {
         threads: 4,
         ..ScanOptions::default()
@@ -215,12 +215,36 @@ fn fuzzy_private_skip_reclaim_diff_and_stale() {
     // 5. Stale folders (0 days threshold should surface dirs with size >= 50k)
     let stale = find_stale_folders(&new_idx, NodeRef::Base(0), 0, 50_000, 10, true).unwrap();
     assert!(!stale.folders.is_empty());
+
+    // 6. Rolling dir-only `.history` + `diff_since_history` + single-index `find_recent_writes`
+    use dq::analytics::{
+        append_history_snapshot, diff_since_history, find_recent_writes, list_history_snapshots,
+        parse_duration_secs,
+    };
+    assert_eq!(parse_duration_secs("24h").unwrap(), 86_400);
+    assert_eq!(parse_duration_secs("7d").unwrap(), 7 * 86_400);
+    append_history_snapshot(&old_idx, 10_000).unwrap();
+    // Simulate a second snapshot written into the same `.history` file on `new_idx`
+    std::fs::copy(
+        dq::format::history_path_for(&prev_path_for(&idx_path)),
+        dq::format::history_path_for(&idx_path),
+    )
+    .unwrap();
+    let snaps = list_history_snapshots(&idx_path).unwrap();
+    assert_eq!(snaps.len(), 1);
+    let hdiff = diff_since_history(&new_idx, 86_400, 250_000, 10, 4, true).unwrap();
+    assert_eq!(hdiff.total_delta_bytes, 500_000);
+    assert_eq!(hdiff.top_grew[0].path, "cache_b");
+
+    let recent = find_recent_writes(&new_idx, NodeRef::Base(0), 3600, 100_000, 10, 4, true).unwrap();
+    assert!(recent.total_recent_bytes >= 500_000);
+    assert!(!recent.folders.is_empty());
 }
 
 #[test]
 fn git_index_scan_status_and_trigram_grep() {
-    use sq::git::{git_status, scan_git_tree};
-    use sq::trigram::{build_trigram_index, grep_index};
+    use dq::git::{git_status, scan_git_tree};
+    use dq::trigram::{build_trigram_index, grep_index};
     use std::process::Command;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -265,7 +289,7 @@ fn git_index_scan_status_and_trigram_grep() {
     assert_eq!(st.untracked, vec!["src/new.rs"]);
 
     // 2. Git-aware scan skips target/ and *.tmp, includes tracked + untracked
-    let idx_path = tmp.path().join("repo.sqi");
+    let idx_path = tmp.path().join("repo.dqi");
     let scan = scan_git_tree(&repo, 4, false).unwrap();
     build_and_write_index(&scan, &idx_path, 0).unwrap();
     let idx = MmapIndex::open(&idx_path).unwrap();
@@ -286,4 +310,76 @@ fn git_index_scan_status_and_trigram_grep() {
     assert!(g2.used_trigram_index);
     assert_eq!(g2.candidate_files, 0);
     assert!(g2.matches.is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn apfs_cow_clone_reclaim_accuracy() {
+    use dq::analytics::true_reclaimable;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cow_root");
+    let dir_ext = root.join("ext_clone_target");
+    let dir_outside = root.join("outside");
+    let dir_both = root.join("both_inside");
+    let dir_partial = root.join("partial_mod");
+    fs::create_dir_all(&dir_ext).unwrap();
+    fs::create_dir_all(&dir_outside).unwrap();
+    fs::create_dir_all(&dir_both).unwrap();
+    fs::create_dir_all(&dir_partial).unwrap();
+
+    // Case 1: 1 MiB file in `ext_clone_target`, CoW-cloned to `outside` -> deleting `ext_clone_target` frees 0 B!
+    let f1 = dir_ext.join("model.bin");
+    fs::write(&f1, vec![0xABu8; 1024 * 1024]).unwrap();
+    let st = Command::new("cp")
+        .args(["-c", f1.to_str().unwrap(), dir_outside.join("model_clone.bin").to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(st.success(), "cp -c failed on APFS");
+
+    // Case 2: 1 MiB file + its CoW clone BOTH inside `both_inside` -> deleting `both_inside` frees 1 MiB ONCE (not 2 MiB, not 0)!
+    let f2 = dir_both.join("a.bin");
+    fs::write(&f2, vec![0xCDu8; 1024 * 1024]).unwrap();
+    assert!(Command::new("cp")
+        .args(["-c", f2.to_str().unwrap(), dir_both.join("b.bin").to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+
+    // Case 3: 1 MiB file in `outside`, CoW-cloned into `partial_mod`, then 128 KiB overwritten -> frees ~128 KiB, ~896 KiB CoW-shared!
+    let f3_orig = dir_outside.join("base.bin");
+    fs::write(&f3_orig, vec![0xEFu8; 1024 * 1024]).unwrap();
+    let f3_mod = dir_partial.join("mod.bin");
+    assert!(Command::new("cp")
+        .args(["-c", f3_orig.to_str().unwrap(), f3_mod.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    {
+        let mut f = fs::OpenOptions::new().write(true).open(&f3_mod).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&vec![0x11u8; 128 * 1024]).unwrap();
+    }
+
+    let idx_path = tmp.path().join("cow.dqi");
+    let scan = scan_tree(&root, &ScanOptions::default()).unwrap();
+    build_and_write_index(&scan, &idx_path, 0).unwrap();
+    let idx = MmapIndex::open(&idx_path).unwrap();
+
+    // Check Case 1: external CoW clone -> 0 B freed, 1 MiB CoW-shared
+    let r1 = true_reclaimable(&idx, idx.lookup_path(&dir_ext).unwrap(), 4).unwrap();
+    assert_eq!(r1.unique_reclaimable_alloc_bytes, 0, "external clone should free 0 B, got {:?}", r1);
+    assert_eq!(r1.cow_shared_alloc_bytes, 1024 * 1024, "got {:?}", r1);
+
+    // Check Case 2: both clones inside target -> 1 MiB freed ONCE, 1 MiB intra-target CoW dedup
+    let r2 = true_reclaimable(&idx, idx.lookup_path(&dir_both).unwrap(), 4).unwrap();
+    assert_eq!(r2.unique_reclaimable_alloc_bytes, 1024 * 1024, "both clones inside should free 1 MiB once, got {:?}", r2);
+    assert_eq!(r2.cow_shared_alloc_bytes, 1024 * 1024, "got {:?}", r2);
+
+    // Check Case 3: partially modified clone -> 128 KiB freed, 896 KiB CoW-shared
+    let r3 = true_reclaimable(&idx, idx.lookup_path(&dir_partial).unwrap(), 4).unwrap();
+    assert_eq!(r3.unique_reclaimable_alloc_bytes, 128 * 1024, "partial clone should free 128 KiB, got {:?}", r3);
+    assert_eq!(r3.cow_shared_alloc_bytes, 896 * 1024, "partial clone should report 896 KiB CoW-shared, got {:?}", r3);
 }

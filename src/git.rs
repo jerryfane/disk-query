@@ -3,14 +3,16 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use memmap2::Mmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::format::{KIND_DIR, KIND_FILE, KIND_SYMLINK};
-use crate::scanner::{pack_ref, read_dir_entries, stat_path, RawNode, ScanResult, WorkerSlab, ROOT_REF};
+#[cfg(not(target_os = "linux"))]
+use crate::scanner::read_dir_entries;
+use crate::scanner::{pack_ref, stat_path, RawNode, ScanResult, WorkerSlab, ROOT_REF};
 
 /// Parsed entry from `.git/index` (DIRC v2 / v3 / v4).
 #[derive(Debug, Clone)]
@@ -178,13 +180,16 @@ pub fn parse_git_index(git_dir: &Path) -> io::Result<Vec<GitIndexEntry>> {
 }
 
 /// Fast 3-tier `.gitignore` rule set:
-/// - `exact_names`: O(1) hash lookup for literal dir/file names (`target`, `node_modules`, `.DS_Store`)
-/// - `exact_exts`:  O(1) hash lookup for `*.ext` rules (`*.o`, `*.rlib`, `*.pyc`)
-/// - `globs`:       fallback glob/anchored/negated rules
+/// - `exact_names` / `exact_dir_names`: O(1) hash lookup for literal basenames (`target`, `node_modules`)
+/// - `exact_rel_paths` / `exact_rel_dir_paths`: O(1) hash lookup for anchored literal paths (`/dist`, `docs/build`)
+/// - `exact_exts`: O(1) hash lookup for `*.ext` rules (`*.o`, `*.rlib`, `*.pyc`)
+/// - `globs`: fallback wildcard/negated rules
 #[derive(Debug, Clone, Default)]
 pub struct GitIgnoreRules {
     pub exact_names: FxHashSet<Vec<u8>>,
     pub exact_dir_names: FxHashSet<Vec<u8>>,
+    pub exact_rel_paths: FxHashSet<Vec<u8>>,
+    pub exact_rel_dir_paths: FxHashSet<Vec<u8>>,
     pub exact_exts: FxHashSet<Vec<u8>>,
     pub globs: Vec<GlobRule>,
     pub has_negations: bool,
@@ -275,6 +280,14 @@ impl GitIgnoreRules {
             } else {
                 s.to_vec()
             };
+            if !negated && anchored && !has_wild {
+                if dir_only {
+                    self.exact_rel_dir_paths.insert(full_pat);
+                } else {
+                    self.exact_rel_paths.insert(full_pat);
+                }
+                continue;
+            }
             self.globs.push(GlobRule {
                 pattern: full_pat,
                 negated,
@@ -290,7 +303,11 @@ impl GitIgnoreRules {
             return true;
         }
         let mut ignored = self.exact_names.contains(name)
-            || (is_dir && self.exact_dir_names.contains(name));
+            || (is_dir && self.exact_dir_names.contains(name))
+            || (!self.exact_rel_paths.is_empty() && self.exact_rel_paths.contains(rel_path))
+            || (is_dir
+                && !self.exact_rel_dir_paths.is_empty()
+                && self.exact_rel_dir_paths.contains(rel_path));
 
         if !ignored && !self.exact_exts.is_empty() && !is_dir {
             if let Some(dot) = memchr::memrchr(b'.', name) {
@@ -350,7 +367,7 @@ fn glob_match(pat: &[u8], text: &[u8]) -> bool {
 ///
 /// - When `tracked_only == true`, reads `.git/index` directly via `mmap` with **zero directory scans**
 ///   inside repos (`~5-30 ms` for 100k tracked files!).
-/// - When `tracked_only == false`, also discovers untracked non-ignored files using `sq`'s parallel
+/// - When `tracked_only == false`, also discovers untracked non-ignored files using `dq`'s parallel
 ///   OS-native directory reader while pruning `.git` / `.gitignore` dirs *before* `openat()`.
 pub fn scan_git_tree(
     root: &Path,
@@ -552,6 +569,8 @@ pub fn scan_git_tree(
         read_errors: 0,
         duration_ms,
         one_file_system: true,
+        has_multilink: false,
+        has_cow_bit: false,
     })
 }
 
@@ -676,8 +695,11 @@ fn walk_untracked_parallel(
     tracked_set: &FxHashSet<Vec<u8>>,
     threads: usize,
 ) -> Vec<RawGitItem> {
-    let queue: Mutex<Vec<(PathBuf, Vec<u8>, GitIgnoreRules)>> =
-        Mutex::new(vec![(repo_root.to_path_buf(), Vec::new(), root_rules.clone())]);
+    let queue: Mutex<Vec<(PathBuf, Vec<u8>, Arc<GitIgnoreRules>)>> = Mutex::new(vec![(
+        repo_root.to_path_buf(),
+        Vec::new(),
+        Arc::new(root_rules.clone()),
+    )]);
     let results: Mutex<Vec<RawGitItem>> = Mutex::new(Vec::new());
     let active = AtomicUsize::new(0);
     let workers = threads.clamp(1, 16);
@@ -687,6 +709,11 @@ fn walk_untracked_parallel(
             s.spawn(|| {
                 let mut scratch = vec![0u8; 64 * 1024];
                 let mut local_out = Vec::new();
+                let mut child_rel: Vec<u8> = Vec::with_capacity(256);
+                let mut subdirs: Vec<(PathBuf, Vec<u8>, Arc<GitIgnoreRules>)> = Vec::new();
+                #[cfg(target_os = "linux")]
+                let mut dents: Vec<(Vec<u8>, u8, u64)> = Vec::new();
+
                 loop {
                     let task = {
                         let mut q = queue.lock().unwrap();
@@ -705,45 +732,132 @@ fn walk_untracked_parallel(
                         continue;
                     };
 
-                    if !dir_rel.is_empty() {
-                        let local_gi = dir_abs.join(".gitignore");
-                        if local_gi.is_file() {
-                            rules.add_file_with_prefix(&local_gi, &dir_rel);
+                    subdirs.clear();
+
+                    #[cfg(target_os = "linux")]
+                    {
+                        use crate::scanner::linux::{open_dir_fd, read_dir_dents_only, statx_at};
+                        if let Ok(fd) = open_dir_fd(None, dir_abs.as_os_str().as_bytes()) {
+                            dents.clear();
+                            let mut has_local_gi = false;
+                            if read_dir_dents_only(fd.0, &mut scratch, |name, d_type, d_ino| {
+                                if !dir_rel.is_empty() && name == b".gitignore" {
+                                    has_local_gi = true;
+                                }
+                                dents.push((name.to_vec(), d_type, d_ino));
+                            })
+                            .is_ok()
+                            {
+                                if has_local_gi {
+                                    let local_gi = dir_abs.join(".gitignore");
+                                    Arc::make_mut(&mut rules).add_file_with_prefix(&local_gi, &dir_rel);
+                                }
+                                for (name, d_type, d_ino) in &dents {
+                                    child_rel.clear();
+                                    if !dir_rel.is_empty() {
+                                        child_rel.extend_from_slice(&dir_rel);
+                                        child_rel.push(b'/');
+                                    }
+                                    child_rel.extend_from_slice(name);
+
+                                    let mut is_dir = *d_type == libc::DT_DIR;
+                                    let mut known_stat: Option<(u8, u64, u64, i64, u64, u64)> = None;
+                                    if *d_type == libc::DT_UNKNOWN {
+                                        if let Some(st) = statx_at(fd.0, name) {
+                                            is_dir = st.0 == KIND_DIR;
+                                            known_stat = Some(st);
+                                        }
+                                    }
+
+                                    if rules.is_ignored(&child_rel, name, is_dir) {
+                                        continue;
+                                    }
+                                    if is_dir {
+                                        let child_abs =
+                                            dir_abs.join(std::ffi::OsStr::from_bytes(name));
+                                        subdirs.push((
+                                            child_abs,
+                                            child_rel.clone(),
+                                            Arc::clone(&rules),
+                                        ));
+                                    } else if !tracked_set.contains(&child_rel) {
+                                        // ONLY call statx on truly untracked, non-ignored files!
+                                        let (kind, alloc, size, mtime_sec, inode, dev) = known_stat
+                                            .or_else(|| statx_at(fd.0, name))
+                                            .unwrap_or_else(|| {
+                                                let k = match *d_type {
+                                                    libc::DT_LNK => KIND_SYMLINK,
+                                                    _ => KIND_FILE,
+                                                };
+                                                (k, 0, 0, 0, *d_ino, 0)
+                                            });
+                                        if kind == KIND_DIR {
+                                            let child_abs =
+                                                dir_abs.join(std::ffi::OsStr::from_bytes(name));
+                                            subdirs.push((
+                                                child_abs,
+                                                child_rel.clone(),
+                                                Arc::clone(&rules),
+                                            ));
+                                        } else {
+                                            local_out.push(RawGitItem {
+                                                rel_path: child_rel.clone(),
+                                                size,
+                                                alloc,
+                                                mtime_sec,
+                                                inode,
+                                                dev,
+                                                kind,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    if let Ok(entries) = read_dir_entries(&dir_abs, &mut scratch) {
-                        let mut subdirs = Vec::new();
-                        for ent in entries {
-                            let mut child_rel = Vec::with_capacity(dir_rel.len() + 1 + ent.name.len());
-                            if !dir_rel.is_empty() {
-                                child_rel.extend_from_slice(&dir_rel);
-                                child_rel.push(b'/');
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        if let Ok(entries) = read_dir_entries(&dir_abs, &mut scratch) {
+                            if !dir_rel.is_empty()
+                                && entries.iter().any(|e| e.name == b".gitignore" && e.kind == KIND_FILE)
+                            {
+                                let local_gi = dir_abs.join(".gitignore");
+                                Arc::make_mut(&mut rules).add_file_with_prefix(&local_gi, &dir_rel);
                             }
-                            child_rel.extend_from_slice(&ent.name);
+                            for ent in entries {
+                                child_rel.clear();
+                                if !dir_rel.is_empty() {
+                                    child_rel.extend_from_slice(&dir_rel);
+                                    child_rel.push(b'/');
+                                }
+                                child_rel.extend_from_slice(&ent.name);
 
-                            let is_dir = ent.kind == KIND_DIR;
-                            if rules.is_ignored(&child_rel, &ent.name, is_dir) {
-                                continue;
-                            }
-                            if is_dir {
-                                let child_abs = dir_abs.join(std::ffi::OsStr::from_bytes(&ent.name));
-                                subdirs.push((child_abs, child_rel, rules.clone()));
-                            } else if !tracked_set.contains(&child_rel) {
-                                local_out.push(RawGitItem {
-                                    rel_path: child_rel,
-                                    size: ent.self_size,
-                                    alloc: ent.self_alloc,
-                                    mtime_sec: ent.mtime_sec,
-                                    inode: ent.inode,
-                                    dev: ent.dev,
-                                    kind: ent.kind,
-                                });
+                                let is_dir = ent.kind == KIND_DIR;
+                                if rules.is_ignored(&child_rel, &ent.name, is_dir) {
+                                    continue;
+                                }
+                                if is_dir {
+                                    let child_abs =
+                                        dir_abs.join(std::ffi::OsStr::from_bytes(&ent.name));
+                                    subdirs.push((child_abs, child_rel.clone(), Arc::clone(&rules)));
+                                } else if !tracked_set.contains(&child_rel) {
+                                    local_out.push(RawGitItem {
+                                        rel_path: child_rel.clone(),
+                                        size: ent.self_size,
+                                        alloc: ent.self_alloc,
+                                        mtime_sec: ent.mtime_sec,
+                                        inode: ent.inode,
+                                        dev: ent.dev,
+                                        kind: ent.kind,
+                                    });
+                                }
                             }
                         }
-                        if !subdirs.is_empty() {
-                            queue.lock().unwrap().extend(subdirs);
-                        }
+                    }
+
+                    if !subdirs.is_empty() {
+                        queue.lock().unwrap().extend(subdirs.drain(..));
                     }
                     active.fetch_sub(1, Ordering::AcqRel);
                 }
@@ -757,7 +871,7 @@ fn walk_untracked_parallel(
     results.into_inner().unwrap()
 }
 
-/// Result of fast parallel `sq git-status`.
+/// Result of fast parallel `dq git-status`.
 #[derive(Debug, Clone)]
 pub struct GitStatusResult {
     pub repo_root: PathBuf,
@@ -831,6 +945,7 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
                 let mut local_extra_dirs = Vec::new();
                 let mut tracked_lookup: FxHashMap<&[u8], usize> = FxHashMap::default();
                 let mut seen: Vec<bool> = Vec::new();
+                let mut child_rel: Vec<u8> = Vec::with_capacity(256);
 
                 loop {
                     let di = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -842,14 +957,6 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
                         canonical_ref.to_path_buf()
                     } else {
                         canonical_ref.join(std::ffi::OsStr::from_bytes(dir_rel))
-                    };
-
-                    let Ok(live_entries) = read_dir_entries(&dir_abs, &mut scratch) else {
-                        // Entire tracked directory missing -> all tracked files in it are deleted
-                        for &ei in idx_list {
-                            local_del.push(String::from_utf8_lossy(&entries_ref[ei].path).into_owned());
-                        }
-                        continue;
                     };
 
                     tracked_lookup.clear();
@@ -864,60 +971,156 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
                         tracked_lookup.insert(base, pos);
                     }
 
-                    for live in &live_entries {
-                        if let Some(&pos) = tracked_lookup.get(live.name.as_slice()) {
-                            seen[pos] = true;
-                            let ent = &entries_ref[idx_list[pos]];
-                            let is_gitlink = (ent.mode & 0o170000) == 0o160000;
-                            if is_gitlink {
-                                continue;
+                    #[cfg(target_os = "linux")]
+                    {
+                        use crate::scanner::linux::{open_dir_fd, read_dir_dents_only, statx_at};
+                        let Ok(fd) = open_dir_fd(None, dir_abs.as_os_str().as_bytes()) else {
+                            for &ei in idx_list {
+                                local_del.push(String::from_utf8_lossy(&entries_ref[ei].path).into_owned());
                             }
-                            if live.kind == KIND_DIR {
-                                local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
-                                continue;
+                            continue;
+                        };
+                        let rd_ok = read_dir_dents_only(fd.0, &mut scratch, |name, d_type, _ino| {
+                            if let Some(&pos) = tracked_lookup.get(name) {
+                                seen[pos] = true;
+                                let ent = &entries_ref[idx_list[pos]];
+                                let is_gitlink = (ent.mode & 0o170000) == 0o160000;
+                                if is_gitlink {
+                                    return;
+                                }
+                                if d_type == libc::DT_DIR {
+                                    local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
+                                    return;
+                                }
+                                // Only statx tracked files/symlinks!
+                                let Some((kind, _alloc, self_size, mtime_sec, _ino, _dev)) =
+                                    statx_at(fd.0, name)
+                                else {
+                                    return;
+                                };
+                                if kind == KIND_DIR {
+                                    local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
+                                    return;
+                                }
+                                let is_symlink =
+                                    kind == KIND_SYMLINK || (ent.mode & 0o170000) == 0o120000;
+                                if is_symlink {
+                                    if mtime_sec == ent.mtime_sec {
+                                        return;
+                                    }
+                                    let file_abs = dir_abs.join(std::ffi::OsStr::from_bytes(name));
+                                    if !git_blob_sha1_matches(&file_abs, true, &ent.sha1) {
+                                        local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
+                                    }
+                                    return;
+                                }
+                                if self_size == ent.file_size && mtime_sec == ent.mtime_sec {
+                                    return;
+                                }
+                                if self_size != ent.file_size {
+                                    local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
+                                } else {
+                                    let file_abs = dir_abs.join(std::ffi::OsStr::from_bytes(name));
+                                    if !git_blob_sha1_matches(&file_abs, false, &ent.sha1) {
+                                        local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
+                                    }
+                                }
+                            } else if let Some(ref r) = rules_ref {
+                                child_rel.clear();
+                                if !dir_rel.is_empty() {
+                                    child_rel.extend_from_slice(dir_rel);
+                                    child_rel.push(b'/');
+                                }
+                                child_rel.extend_from_slice(name);
+                                let is_dir = if d_type == libc::DT_UNKNOWN {
+                                    statx_at(fd.0, name).map(|s| s.0 == KIND_DIR).unwrap_or(false)
+                                } else {
+                                    d_type == libc::DT_DIR
+                                };
+                                if !r.is_ignored(&child_rel, name, is_dir) {
+                                    if is_dir {
+                                        local_extra_dirs.push((
+                                            dir_abs.join(std::ffi::OsStr::from_bytes(name)),
+                                            child_rel.clone(),
+                                        ));
+                                    } else {
+                                        local_unt.push(String::from_utf8_lossy(&child_rel).into_owned());
+                                    }
+                                }
                             }
-                            let is_symlink =
-                                live.kind == KIND_SYMLINK || (ent.mode & 0o170000) == 0o120000;
-                            if is_symlink {
-                                if live.mtime_sec == ent.mtime_sec {
+                        });
+                        if rd_ok.is_err() {
+                            for &ei in idx_list {
+                                local_del.push(String::from_utf8_lossy(&entries_ref[ei].path).into_owned());
+                            }
+                            continue;
+                        }
+                    }
+
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let Ok(live_entries) = read_dir_entries(&dir_abs, &mut scratch) else {
+                            // Entire tracked directory missing -> all tracked files in it are deleted
+                            for &ei in idx_list {
+                                local_del.push(String::from_utf8_lossy(&entries_ref[ei].path).into_owned());
+                            }
+                            continue;
+                        };
+
+                        for live in &live_entries {
+                            if let Some(&pos) = tracked_lookup.get(live.name.as_slice()) {
+                                seen[pos] = true;
+                                let ent = &entries_ref[idx_list[pos]];
+                                let is_gitlink = (ent.mode & 0o170000) == 0o160000;
+                                if is_gitlink {
                                     continue;
                                 }
-                                let file_abs = dir_abs.join(std::ffi::OsStr::from_bytes(&live.name));
-                                if !git_blob_sha1_matches(&file_abs, true, &ent.sha1) {
+                                if live.kind == KIND_DIR {
                                     local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
+                                    continue;
                                 }
-                                continue;
-                            }
-                            // Fast stat-cache check: identical size + mtime_sec -> clean!
-                            if live.self_size == ent.file_size && live.mtime_sec == ent.mtime_sec {
-                                continue;
-                            }
-                            if live.self_size != ent.file_size {
-                                local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
-                            } else {
-                                // Size matches but mtime changed -> verify exact Git blob SHA-1!
-                                let file_abs = dir_abs.join(std::ffi::OsStr::from_bytes(&live.name));
-                                if !git_blob_sha1_matches(&file_abs, false, &ent.sha1) {
+                                let is_symlink =
+                                    live.kind == KIND_SYMLINK || (ent.mode & 0o170000) == 0o120000;
+                                if is_symlink {
+                                    if live.mtime_sec == ent.mtime_sec {
+                                        continue;
+                                    }
+                                    let file_abs = dir_abs.join(std::ffi::OsStr::from_bytes(&live.name));
+                                    if !git_blob_sha1_matches(&file_abs, true, &ent.sha1) {
+                                        local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
+                                    }
+                                    continue;
+                                }
+                                // Fast stat-cache check: identical size + mtime_sec -> clean!
+                                if live.self_size == ent.file_size && live.mtime_sec == ent.mtime_sec {
+                                    continue;
+                                }
+                                if live.self_size != ent.file_size {
                                     local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
-                                }
-                            }
-                        } else if let Some(ref r) = rules_ref {
-                            let mut child_rel = Vec::with_capacity(dir_rel.len() + 1 + live.name.len());
-                            if !dir_rel.is_empty() {
-                                child_rel.extend_from_slice(dir_rel);
-                                child_rel.push(b'/');
-                            }
-                            child_rel.extend_from_slice(&live.name);
-                            let is_dir = live.kind == KIND_DIR;
-                            if !r.is_ignored(&child_rel, &live.name, is_dir) {
-                                if is_dir {
-                                    // Check if this subdir is NOT already in tracked `by_dir`
-                                    local_extra_dirs.push((
-                                        dir_abs.join(std::ffi::OsStr::from_bytes(&live.name)),
-                                        child_rel,
-                                    ));
                                 } else {
-                                    local_unt.push(String::from_utf8_lossy(&child_rel).into_owned());
+                                    // Size matches but mtime changed -> verify exact Git blob SHA-1!
+                                    let file_abs = dir_abs.join(std::ffi::OsStr::from_bytes(&live.name));
+                                    if !git_blob_sha1_matches(&file_abs, false, &ent.sha1) {
+                                        local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
+                                    }
+                                }
+                            } else if let Some(ref r) = rules_ref {
+                                child_rel.clear();
+                                if !dir_rel.is_empty() {
+                                    child_rel.extend_from_slice(dir_rel);
+                                    child_rel.push(b'/');
+                                }
+                                child_rel.extend_from_slice(&live.name);
+                                let is_dir = live.kind == KIND_DIR;
+                                if !r.is_ignored(&child_rel, &live.name, is_dir) {
+                                    if is_dir {
+                                        local_extra_dirs.push((
+                                            dir_abs.join(std::ffi::OsStr::from_bytes(&live.name)),
+                                            child_rel.clone(),
+                                        ));
+                                    } else {
+                                        local_unt.push(String::from_utf8_lossy(&child_rel).into_owned());
+                                    }
                                 }
                             }
                         }
@@ -958,23 +1161,60 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
             .collect();
         let mut scratch = vec![0u8; 64 * 1024];
         let mut unt_guard = untracked.lock().unwrap();
+        let mut c_rel: Vec<u8> = Vec::with_capacity(256);
         while let Some((d_abs, d_rel)) = stack.pop() {
-            if let Ok(ents) = read_dir_entries(&d_abs, &mut scratch) {
-                for ent in ents {
-                    let mut c_rel = Vec::with_capacity(d_rel.len() + 1 + ent.name.len());
-                    c_rel.extend_from_slice(&d_rel);
-                    c_rel.push(b'/');
-                    c_rel.extend_from_slice(&ent.name);
-                    let is_dir = ent.kind == KIND_DIR;
-                    if r.is_ignored(&c_rel, &ent.name, is_dir) {
-                        continue;
-                    }
-                    if is_dir {
-                        if !tracked_dirs.contains(c_rel.as_slice()) {
-                            stack.push((d_abs.join(std::ffi::OsStr::from_bytes(&ent.name)), c_rel));
+            #[cfg(target_os = "linux")]
+            {
+                use crate::scanner::linux::{open_dir_fd, read_dir_dents_only, statx_at};
+                if let Ok(fd) = open_dir_fd(None, d_abs.as_os_str().as_bytes()) {
+                    let _ = read_dir_dents_only(fd.0, &mut scratch, |name, d_type, _ino| {
+                        c_rel.clear();
+                        c_rel.extend_from_slice(&d_rel);
+                        c_rel.push(b'/');
+                        c_rel.extend_from_slice(name);
+                        let is_dir = if d_type == libc::DT_UNKNOWN {
+                            statx_at(fd.0, name).map(|s| s.0 == KIND_DIR).unwrap_or(false)
+                        } else {
+                            d_type == libc::DT_DIR
+                        };
+                        if r.is_ignored(&c_rel, name, is_dir) {
+                            return;
                         }
-                    } else {
-                        unt_guard.push(String::from_utf8_lossy(&c_rel).into_owned());
+                        if is_dir {
+                            if !tracked_dirs.contains(c_rel.as_slice()) {
+                                stack.push((
+                                    d_abs.join(std::ffi::OsStr::from_bytes(name)),
+                                    c_rel.clone(),
+                                ));
+                            }
+                        } else {
+                            unt_guard.push(String::from_utf8_lossy(&c_rel).into_owned());
+                        }
+                    });
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                if let Ok(ents) = read_dir_entries(&d_abs, &mut scratch) {
+                    for ent in ents {
+                        c_rel.clear();
+                        c_rel.extend_from_slice(&d_rel);
+                        c_rel.push(b'/');
+                        c_rel.extend_from_slice(&ent.name);
+                        let is_dir = ent.kind == KIND_DIR;
+                        if r.is_ignored(&c_rel, &ent.name, is_dir) {
+                            continue;
+                        }
+                        if is_dir {
+                            if !tracked_dirs.contains(c_rel.as_slice()) {
+                                stack.push((
+                                    d_abs.join(std::ffi::OsStr::from_bytes(&ent.name)),
+                                    c_rel.clone(),
+                                ));
+                            }
+                        } else {
+                            unt_guard.push(String::from_utf8_lossy(&c_rel).into_owned());
+                        }
                     }
                 }
             }

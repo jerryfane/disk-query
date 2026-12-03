@@ -8,15 +8,18 @@ use std::time::Instant;
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use rustc_hash::FxHashSet;
 
+#[cfg(target_os = "macos")]
+use crate::format::FLAG_COW_SHARED;
 use crate::format::{
-    FLAG_HARDLINK_DEDUP, FLAG_READ_ERROR, KIND_DIR, KIND_FILE, KIND_OTHER, KIND_SYMLINK,
+    FLAG_HARDLINK_DEDUP, FLAG_MULTI_LINK, FLAG_READ_ERROR, KIND_DIR, KIND_FILE, KIND_OTHER,
+    KIND_SYMLINK,
 };
 use crate::git::GitIgnoreRules;
 
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
 #[cfg(target_os = "linux")]
-mod linux;
+pub(crate) mod linux;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod fallback;
 
@@ -42,7 +45,7 @@ pub struct ScanOptions {
     /// `Keychains`, `1Password`, `Messages`, `Mail`, `Cookies`, etc.) so sensitive folder
     /// names never enter the index and non-root scans avoid macOS TCC prompts.
     pub skip_private: bool,
-    /// Optional `.gitignore`-style global exclude rules (e.g., `~/.config/sq/ignore` or `--exclude-file`).
+    /// Optional `.gitignore`-style global exclude rules (e.g., `~/.config/dq/ignore` or `--exclude-file`).
     pub ignore_rules: Option<Arc<GitIgnoreRules>>,
 }
 
@@ -68,10 +71,10 @@ impl Default for ScanOptions {
     }
 }
 
-/// Automatically load `~/.config/sq/ignore` (`.gitignore` syntax) if present.
+/// Automatically load `~/.config/dq/ignore` (`.gitignore` syntax) if present.
 pub fn load_default_sq_ignore() -> Option<Arc<GitIgnoreRules>> {
     let home = std::env::var_os("HOME")?;
-    let p = PathBuf::from(home).join(".config/sq/ignore");
+    let p = PathBuf::from(home).join(".config/dq/ignore");
     if !p.is_file() {
         return None;
     }
@@ -81,7 +84,7 @@ pub fn load_default_sq_ignore() -> Option<Arc<GitIgnoreRules>> {
 }
 
 /// Strict default private-folder skip list checked *before* `openat()` so sensitive paths
-/// are never entered or recorded in `.sqi`.
+/// are never entered or recorded in `.dqi`.
 #[inline]
 pub fn is_private_dir_name(name: &[u8]) -> bool {
     matches!(
@@ -172,6 +175,8 @@ pub struct ScanResult {
     pub read_errors: usize,
     pub duration_ms: u64,
     pub one_file_system: bool,
+    pub has_multilink: bool,
+    pub has_cow_bit: bool,
 }
 
 /// 64-shard concurrent set for deduplicating hardlinks (ONLY touched when `nlink > 1`)
@@ -358,16 +363,22 @@ fn walk_open_fd(
                 dirfd,
                 expected_entries,
                 ctx.scratch,
-                |name, kind, mut self_alloc, mut self_size, mtime_sec, inode, dev, nlink, dir_ec| {
+                |name, kind, mut self_alloc, mut self_size, mtime_sec, inode, dev, nlink, dir_ec, cow_shared| {
                     if ctx.opts.one_file_system && dev != 0 && dev != ctx.root_dev {
                         return;
                     }
                     let mut flags = kind;
                     if kind == KIND_FILE {
-                        if nlink > 1 && inode != 0 && !ctx.hardlinks.insert(dev, inode) {
-                            flags |= FLAG_HARDLINK_DEDUP;
-                            self_alloc = 0;
-                            self_size = 0;
+                        if cow_shared {
+                            flags |= FLAG_COW_SHARED;
+                        }
+                        if nlink > 1 {
+                            flags |= FLAG_MULTI_LINK;
+                            if inode != 0 && !ctx.hardlinks.insert(dev, inode) {
+                                flags |= FLAG_HARDLINK_DEDUP;
+                                self_alloc = 0;
+                                self_size = 0;
+                            }
                         }
                         ctx.slab.push_node(
                             name,
@@ -475,10 +486,13 @@ fn walk_open_fd(
                     }
                     let mut flags = kind;
                     if kind == KIND_FILE {
-                        if nlink > 1 && inode != 0 && !ctx.hardlinks.insert(dev, inode) {
-                            flags |= FLAG_HARDLINK_DEDUP;
-                            self_alloc = 0;
-                            self_size = 0;
+                        if nlink > 1 {
+                            flags |= FLAG_MULTI_LINK;
+                            if inode != 0 && !ctx.hardlinks.insert(dev, inode) {
+                                flags |= FLAG_HARDLINK_DEDUP;
+                                self_alloc = 0;
+                                self_size = 0;
+                            }
                         }
                         ctx.slab.push_node(
                             name,
@@ -987,6 +1001,8 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
         read_errors: read_errors.load(Ordering::Relaxed),
         duration_ms,
         one_file_system: options.one_file_system,
+        has_multilink: true,
+        has_cow_bit: cfg!(target_os = "macos"),
     })
 }
 

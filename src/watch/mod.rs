@@ -31,7 +31,7 @@ pub fn current_journal_cursor() -> u64 {
     }
 }
 
-/// One-shot incremental update of an existing `.sqi` index using the immutable-base +
+/// One-shot incremental update of an existing `.dqi` index using the immutable-base +
 /// lightweight `.delta` sidecar overlay (takes milliseconds & writes only KB even on 26M+ files!).
 pub fn update_once(
     root: &Path,
@@ -163,7 +163,7 @@ pub fn run_watch_daemon(
         let scan = scan_tree(&canonical_root, opts)?;
         let summary = build_and_write_index(&scan, index_path, cursor)?;
         eprintln!(
-            "[sq watch] Initial scan: {} nodes ({} alloc) in {} ms",
+            "[dq watch] Initial scan: {} nodes ({} alloc) in {} ms",
             summary.node_count,
             format_bytes(summary.total_alloc),
             scan.duration_ms
@@ -181,7 +181,7 @@ pub fn run_watch_daemon(
     {
         let _ = zfs_dataset;
         eprintln!(
-            "[sq watch] Starting macOS FSEvents delta daemon on {} (flush every {}s, cursor={})",
+            "[dq watch] Starting macOS FSEvents delta daemon on {} (flush every {}s, cursor={})",
             canonical_root.display(),
             flush_interval.as_secs(),
             initial_cursor
@@ -214,7 +214,7 @@ pub fn run_watch_daemon(
             let idx_after = MmapIndex::open(index_path)?;
             let root_v = idx_after.node_view(NodeRef::Base(0));
             eprintln!(
-                "[sq watch] Delta flush in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc{}",
+                "[dq watch] Delta flush in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc{}",
                 t0.elapsed().as_millis(),
                 stats.dirty_dirs_processed,
                 stats.entries_added,
@@ -232,7 +232,7 @@ pub fn run_watch_daemon(
     {
         if let Some(ds) = zfs_dataset {
             eprintln!(
-                "[sq watch] Starting Linux ZFS diff delta watcher on dataset '{}' every {}s",
+                "[dq watch] Starting Linux ZFS diff delta watcher on dataset '{}' every {}s",
                 ds,
                 flush_interval.as_secs()
             );
@@ -247,7 +247,7 @@ pub fn run_watch_daemon(
                         let idx_after = MmapIndex::open(index_path)?;
                         let root_v = idx_after.node_view(NodeRef::Base(0));
                         eprintln!(
-                            "[sq watch] ZFS delta flush in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc",
+                            "[dq watch] ZFS delta flush in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc",
                             t0.elapsed().as_millis(),
                             stats.dirty_dirs_processed,
                             stats.entries_added,
@@ -267,7 +267,7 @@ pub fn run_watch_daemon(
             Arc::clone(&stop),
         ) {
             eprintln!(
-                "[sq watch] Starting Linux fanotify delta daemon on {} (flush every {}s)",
+                "[dq watch] Starting Linux fanotify delta daemon on {} (flush every {}s)",
                 canonical_root.display(),
                 flush_interval.as_secs()
             );
@@ -287,7 +287,7 @@ pub fn run_watch_daemon(
                 let idx_after = MmapIndex::open(index_path)?;
                 let root_v = idx_after.node_view(NodeRef::Base(0));
                 eprintln!(
-                    "[sq watch] fanotify delta flush in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc",
+                    "[dq watch] fanotify delta flush in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc",
                     t0.elapsed().as_millis(),
                     stats.dirty_dirs_processed,
                     stats.entries_added,
@@ -300,7 +300,7 @@ pub fn run_watch_daemon(
         }
 
         eprintln!(
-            "[sq watch] fanotify unavailable (needs CAP_SYS_ADMIN); falling back to periodic parallel refresh every {}s",
+            "[dq watch] fanotify unavailable (needs CAP_SYS_ADMIN); falling back to periodic parallel refresh every {}s",
             flush_interval.as_secs()
         );
         let mut gen = initial_cursor;
@@ -310,7 +310,7 @@ pub fn run_watch_daemon(
             gen = gen.wrapping_add(1);
             let summary = build_and_write_index(&scan, index_path, gen)?;
             eprintln!(
-                "[sq watch] Periodic refresh: {} nodes ({} alloc) in {} ms",
+                "[dq watch] Periodic refresh: {} nodes ({} alloc) in {} ms",
                 summary.node_count,
                 format_bytes(summary.total_alloc),
                 scan.duration_ms
