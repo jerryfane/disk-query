@@ -20,8 +20,8 @@ Fast full-disk & Git file tree indexer with instant queries, fuzzy search, conte
   - **Recent writes (`dq recent --since 24h` / `7d`):** find folders with the most newly written data even without prior snapshots.
   - **Stale cache detection (`dq stale --days 7`):** surface the largest untouched folders without duplicate nested-folder noise.
   - **True reclaimable space (`dq reclaim`):** calculates how much disk space deleting a folder will actually free — accounting for hardlinks shared outside the folder, APFS CoW clones, Btrfs/XFS reflinks, and active ZFS snapshots.
-- **Always-live incremental updates (`dq service` / `dq watch` / `dq update` / `dq compact`)**
-  - Install a lightweight background service (`dq service install ~`) on macOS (`launchd`) or Linux (`systemd`) to keep your index continuously live via native filesystem change tracking with automatic rolling history snapshots.
+- **Always-live by default (`dq scan` auto-starts the watcher)**
+  - Running `dq scan ~` automatically installs and starts a lightweight background watcher (`launchd` on macOS / `systemd` on Linux) so your index stays continuously live via native filesystem change tracking with rolling history snapshots — pass `--no-watch` for a one-shot scan, or manage watchers with `dq service status` / `dq service uninstall`.
 
 ## Install
 
@@ -38,14 +38,11 @@ cargo build --release   # binary at ./target/release/dq
 ## Usage
 
 ```bash
-# Full disk or directory scan (auto-managed in ~/.cache/dq/; scanning a subfolder splices it in place)
+# Scan once — auto-installs the background live watcher (use --no-watch to skip)
 dq scan ~
 dq scan ~/Projects/repo --git --tracked-only   # isolated repo index (never touches disk index)
 dq indexes                                     # list all cached tree & repo indexes
-
-# Keep your index live automatically in the background (macOS launchd / Linux systemd)
-dq service install ~
-dq service status
+dq service status                              # check active background watcher(s)
 
 # Disk usage & server-ops analytics (all support --json; auto-selects the covering index)
 dq top ~ -n 20

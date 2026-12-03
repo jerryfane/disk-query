@@ -20,7 +20,10 @@ use dq::fuzzy::fuzzy_search;
 use dq::git::{git_status, scan_git_tree};
 use dq::index::MmapIndex;
 use dq::scanner::{scan_tree, ScanOptions, ScanProgress};
-use dq::service::{install_service, service_status, uninstall_service};
+use dq::service::{
+    ensure_watcher_for_index, install_service, service_status, uninstall_service,
+    uninstall_watcher_for_root,
+};
 use dq::store::{
     discover_indexes, plan_disk_scan, remove_index_and_sidecars, repo_index_path_for,
     resolve_index_for_query, tree_index_path_for, ScanPlan,
@@ -57,8 +60,11 @@ enum ServiceAction {
         #[arg(long)]
         zfs_dataset: Option<String>,
     },
-    /// Stop and remove the background live watcher service
-    Uninstall,
+    /// Stop and remove background live watcher service(s) (all if no root given)
+    Uninstall {
+        /// Optional root directory to stop watching
+        root: Option<PathBuf>,
+    },
     /// Show background watcher installation and runtime status
     Status,
 }
@@ -94,6 +100,9 @@ enum Commands {
         /// Force a standalone index instead of splicing into an existing covering parent index
         #[arg(long)]
         standalone: bool,
+        /// Do not auto-install/start the background live watcher after scanning
+        #[arg(long)]
+        no_watch: bool,
         /// Do not skip virtual/auxiliary filesystems (/proc, /sys, /dev, /System/Volumes)
         #[arg(long)]
         no_skip_virtual: bool,
@@ -588,6 +597,7 @@ fn run() -> Result<(), String> {
             git,
             tracked_only,
             standalone,
+            no_watch,
             no_skip_virtual,
         } => {
             let mut opts = ScanOptions::default();
@@ -611,6 +621,11 @@ fn run() -> Result<(), String> {
             let total_start = Instant::now();
             let cursor = current_journal_cursor();
             let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+            let auto_watch = !git
+                && !no_watch
+                && explicit_index.is_none()
+                && std::env::var_os("DQ_NO_AUTO_WATCH").is_none()
+                && std::env::var_os("DQ_CACHE_DIR").is_none();
 
             // Unified routing when `-i` is omitted:
             // - `--git` -> isolated `~/.cache/dq/repos/<slug>-<hash>.dqi` (never touches disk trees!)
@@ -665,6 +680,12 @@ fn run() -> Result<(), String> {
                             stats.duration_ms,
                             if stats.compacted { " (auto-compacted)" } else { "" }
                         );
+                        if auto_watch {
+                            match ensure_watcher_for_index(&existing_root, &existing_index, 30) {
+                                Ok(msg) => println!("  Watcher:  {msg}"),
+                                Err(e) => eprintln!("  Watcher:  not started ({e})"),
+                            }
+                        }
                         return Ok(());
                     }
                     ScanPlan::ReplaceSameRoot { index_path } => (index_path, Vec::new()),
@@ -718,9 +739,12 @@ fn run() -> Result<(), String> {
             if let Ok(live_idx) = MmapIndex::open(&index_path) {
                 let _ = append_history_snapshot(&live_idx, HISTORY_MIN_DIR_BYTES);
             }
-            // Prune any narrower overlapping indexes now subsumed by this broader scan
+            // Prune any narrower overlapping indexes (and their watchers) now subsumed by this broader scan
             for old in &subsumed_children {
                 if old.path != index_path {
+                    if auto_watch {
+                        uninstall_watcher_for_root(&old.root);
+                    }
                     let _ = remove_index_and_sidecars(&old.path);
                 }
             }
@@ -762,6 +786,12 @@ fn run() -> Result<(), String> {
                     "  Subsumed: {} narrower index(es) replaced by this broader scan",
                     subsumed_children.len()
                 );
+            }
+            if auto_watch {
+                match ensure_watcher_for_index(&scan.root_path, &index_path, 30) {
+                    Ok(msg) => println!("  Watcher:  {msg}"),
+                    Err(e) => eprintln!("  Watcher:  not started ({e})"),
+                }
             }
         }
 
@@ -1654,8 +1684,8 @@ fn run() -> Result<(), String> {
                 )?;
                 println!("{msg}");
             }
-            ServiceAction::Uninstall => {
-                let msg = uninstall_service()?;
+            ServiceAction::Uninstall { root } => {
+                let msg = uninstall_service(root.as_deref())?;
                 println!("{msg}");
             }
             ServiceAction::Status => {
