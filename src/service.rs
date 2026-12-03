@@ -67,6 +67,7 @@ pub fn install_service(
 
     let log_dir = cache_dir();
     fs::create_dir_all(&log_dir).map_err(|e| format!("create {}: {e}", log_dir.display()))?;
+    #[cfg(target_os = "macos")]
     let log_path = log_dir.join("watch.log");
 
     #[cfg(target_os = "macos")]

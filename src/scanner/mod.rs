@@ -1033,7 +1033,7 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
         duration_ms,
         one_file_system: options.one_file_system,
         has_multilink: true,
-        has_cow_bit: cfg!(target_os = "macos"),
+        has_cow_bit: false,
     })
 }
 

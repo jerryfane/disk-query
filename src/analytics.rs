@@ -618,10 +618,10 @@ fn bit_get(bits: &[u64], idx: usize) -> bool {
 
 /// Candidate unique-to-target file (1 per unique inode not hardlinked outside target) for CoW analysis.
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 struct CowCandidate {
     node_id: u32,
     alloc: u64,
-    #[allow(dead_code)]
     dev: u64,
 }
 
@@ -631,45 +631,85 @@ fn resolve_cow_and_snapshots(
     idx: &MmapIndex,
     target_path: &Path,
     candidates: &[CowCandidate],
+    hardlink_shared_outside: &FxHashMap<(u64, u64), (u64, u64)>,
     all_unique_nids_for_zfs: &[u32],
     zfs_snap_ts: Option<i64>,
     threads: usize,
 ) -> (u64, usize, u64) {
     #[cfg(target_os = "macos")]
     {
-        let _ = (target_path, all_unique_nids_for_zfs, zfs_snap_ts);
-        if candidates.is_empty() {
-            return (0, 0, 0);
-        }
-        use crate::scanner::macos::{query_apfs_cow_info, EF_MAY_SHARE_BLOCKS};
+        let _ = (idx, candidates, all_unique_nids_for_zfs, zfs_snap_ts);
+        use crate::scanner::macos::{
+            collect_apfs_cow_shared_in_subtree, query_apfs_cow_info, EF_MAY_SHARE_BLOCKS,
+        };
         use std::sync::atomic::AtomicUsize;
 
-        let n_threads = threads.clamp(1, 16).min(candidates.len());
+        // Fast parallel bulk scan ONLY of `target_path` for files with `EF_MAY_SHARE_BLOCKS`
+        // (keeps full-disk `dq scan` at peak zero-CMNEXT speed AND captures live APFS clones
+        // even if cloned after the last scan!).
+        let raw_cow: Vec<(u64, u64, PathBuf, u64)> = if target_path.is_dir() {
+            collect_apfs_cow_shared_in_subtree(target_path, threads)
+        } else if target_path.is_file() {
+            match std::fs::symlink_metadata(target_path) {
+                Ok(m) => {
+                    use std::os::unix::fs::MetadataExt;
+                    vec![(m.dev(), m.ino(), target_path.to_path_buf(), m.blocks() * 512)]
+                }
+                Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
+        if raw_cow.is_empty() {
+            return (0, 0, 0);
+        }
+
+        // Deduplicate by `(dev, inode)` and skip inodes already counted as hardlink-shared outside `target`!
+        let mut unique_cow_inodes: FxHashMap<(u64, u64), (PathBuf, u64)> = FxHashMap::default();
+        for (dev, ino, path, alloc) in raw_cow {
+            if ino != 0 && hardlink_shared_outside.contains_key(&(dev, ino)) {
+                continue;
+            }
+            unique_cow_inodes
+                .entry((dev, ino))
+                .and_modify(|e| {
+                    if alloc > e.1 {
+                        e.1 = alloc;
+                    }
+                })
+                .or_insert((path, alloc));
+        }
+        let cow_list: Vec<(u64, PathBuf, u64)> = unique_cow_inodes
+            .into_iter()
+            .map(|((dev, _), (p, a))| (dev, p, a))
+            .collect();
+        if cow_list.is_empty() {
+            return (0, 0, 0);
+        }
+
+        let n_threads = threads.clamp(1, 16).min(cow_list.len());
         let next = AtomicUsize::new(0);
-        // Queried results: `(alloc, dev, priv_size, clone_id, ext_flags, clone_refcnt)`
         let out: Mutex<Vec<(u64, u64, u64, u64, u64, u32)>> =
-            Mutex::new(Vec::with_capacity(candidates.len()));
+            Mutex::new(Vec::with_capacity(cow_list.len()));
 
         std::thread::scope(|s| {
             let next_ref = &next;
             let out_ref = &out;
+            let list_ref = &cow_list;
             for _ in 0..n_threads {
                 s.spawn(move || {
                     let mut local = Vec::new();
                     loop {
                         let ci = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if ci >= candidates.len() {
+                        if ci >= list_ref.len() {
                             break;
                         }
-                        let c = candidates[ci];
-                        if c.alloc == 0 {
-                            continue;
-                        }
-                        let p = idx.full_path(NodeRef::Base(c.node_id));
-                        if let Some(info) = query_apfs_cow_info(&p) {
+                        let (dev, ref p, alloc) = list_ref[ci];
+                        if let Some(info) = query_apfs_cow_info(p) {
                             local.push((
-                                c.alloc,
-                                c.dev,
+                                alloc,
+                                dev,
                                 info.private_size,
                                 info.clone_id,
                                 info.ext_flags,
@@ -685,8 +725,6 @@ fn resolve_cow_and_snapshots(
         });
 
         let queried = out.into_inner().unwrap();
-        // Group unmodified APFS clone groups (`clone_refcnt > 1 && clone_id != 0`) by `(dev, clone_id)`.
-        // Remember: each entry in `candidates` is ONE unique-to-target inode, matching APFS's `clone_refcnt`!
         struct CloneGroup {
             in_target_inodes: u32,
             refcnt: u32,
@@ -720,8 +758,6 @@ fn resolve_cow_and_snapshots(
                         sum_priv: priv_sz.min(alloc),
                     });
             } else {
-                // Partially modified APFS CoW clone OR file pinned by an APFS local snapshot:
-                // `private_size` is guaranteed uniquely reclaimable; `alloc - private_size` is CoW-shared!
                 let shared = alloc.saturating_sub(priv_sz.min(alloc));
                 if shared > 0 {
                     cow_non_freed = cow_non_freed.saturating_add(shared);
@@ -732,10 +768,8 @@ fn resolve_cow_and_snapshots(
 
         for (_, g) in groups {
             let true_freed = if g.in_target_inodes >= g.refcnt {
-                // ALL live clones of this clone group live inside `target` -> freed ONCE (dedup intra-target clones!)
                 g.max_alloc.max(g.sum_priv)
             } else {
-                // At least one live clone exists OUTSIDE `target` -> only private (non-shared) bytes freed!
                 g.sum_priv
             };
             let non_freed = g.sum_alloc.saturating_sub(true_freed);
@@ -750,6 +784,7 @@ fn resolve_cow_and_snapshots(
 
     #[cfg(target_os = "linux")]
     {
+        let _ = hardlink_shared_outside;
         use crate::scanner::linux::{
             detect_linux_cow_fs, query_fiemap_shared_bytes, LinuxCowFs,
         };
@@ -877,7 +912,7 @@ fn resolve_cow_and_snapshots(
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (idx, target_path, candidates, all_unique_nids_for_zfs, zfs_snap_ts, threads);
+        let _ = (idx, target_path, candidates, hardlink_shared_outside, all_unique_nids_for_zfs, zfs_snap_ts, threads);
         (0, 0, 0)
     }
 }
@@ -923,7 +958,7 @@ pub fn true_reclaimable(idx: &MmapIndex, target: NodeRef, threads: usize) -> io:
     let want_zfs_nids = zfs_snap_ts.is_some();
 
     #[cfg(target_os = "macos")]
-    let want_all_cow_cands = !has_cow_bit;
+    let want_all_cow_cands = false;
     #[cfg(target_os = "macos")]
     let zfs_snap_ts: Option<i64> = None;
     #[cfg(target_os = "macos")]
@@ -1017,6 +1052,7 @@ pub fn true_reclaimable(idx: &MmapIndex, target: NodeRef, threads: usize) -> io:
         let mut shared_alloc = 0u64;
         let mut shared_size = 0u64;
         let mut shared_files = 0usize;
+        let mut shared_outside_map: FxHashMap<(u64, u64), (u64, u64)> = FxHashMap::default();
 
         if !multi_node_ids.is_empty() {
             let meta_mmap = open_meta_mmap(idx.index_path(), nodes.len())?;
@@ -1108,9 +1144,9 @@ pub fn true_reclaimable(idx: &MmapIndex, target: NodeRef, threads: usize) -> io:
                 });
             }
 
-            let shared_map = shared_outside.into_inner().unwrap();
+            shared_outside_map = shared_outside.into_inner().unwrap();
             for ((dev, _ino), (a_in, s_in, rep_nid, is_cow)) in subtree_inodes {
-                if let Some(&(a_out, s_out)) = shared_map.get(&(dev, _ino)) {
+                if let Some(&(a_out, s_out)) = shared_outside_map.get(&(dev, _ino)) {
                     shared_alloc += a_in.max(a_out);
                     shared_size += s_in.max(s_out);
                     shared_files += 1;
@@ -1138,6 +1174,7 @@ pub fn true_reclaimable(idx: &MmapIndex, target: NodeRef, threads: usize) -> io:
             idx,
             &target_path,
             &cow_candidates,
+            &shared_outside_map,
             &zfs_unique_nids,
             zfs_snap_ts,
             threads,
@@ -1302,6 +1339,7 @@ pub fn true_reclaimable(idx: &MmapIndex, target: NodeRef, threads: usize) -> io:
         idx,
         &target_path,
         &cow_candidates,
+        &shared_map,
         &zfs_unique_nids,
         zfs_snap_ts,
         threads,

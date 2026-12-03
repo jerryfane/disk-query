@@ -80,7 +80,7 @@ Use `-i <path>` to target a specific `.dqi` file, `-x` (`--one-file-system`) to 
 
 | Tool | Time (`12` threads) | Output | Follow-up `top` / `find` |
 |---|---:|---|---:|
-| **`dq -j 12`** | **`3.19s–5.18s` walk / `3.45s–6.06s` total** | **Persistent `.dqi` + `.meta` + `.fmask` mmap index** | **`~40 µs` `top` / `1.1 ms` `find`** |
+| **`dq -j 12`** | **`3.94s` walk (`313k/s`) / `4.31s` total** | **Persistent `.dqi` + `.meta` + `.fmask` mmap index** | **`98 µs` `top` / `1.39 ms` `find`** |
 | `dua -t 12` (v3.1.0) | `5.95s` | Top-level aggregate only | re-walk |
 | `dumac` (`RAYON_NUM_THREADS=12`) | `7.54s` | Single total size only | re-walk |
 | `diskus -j 12` (v0.9.0) | `20.72s` | Single total size only | re-walk |
@@ -89,11 +89,11 @@ Use `-i <path>` to target a specific `.dqi` file, `-x` (`--one-file-system`) to 
 | `ncdu` v2.9.2 (Zig, 1 thread) | `42.82s` | JSON dump (`87 MiB`) | re-parse JSON |
 | `/usr/bin/du -sk` (1 thread) | `50.89s` | Single total size | re-walk |
 
-### 2. Full-Tree Disk Scan — Linux NVMe ZFS (8.70M nodes, 537 GiB, all tools pinned to **16 threads**)
+### 2. Full-Tree Disk Scan — Linux NVMe ZFS (8.75M nodes, 537 GiB, all tools pinned to **16 threads**)
 
 | Tool | Time (`16` threads) | Output | Follow-up `top` / `find` / `fuzzy` |
 |---|---:|---|---:|
-| **`dq -j 16`** | **`9.82s` walk (`889k/s`) / `13.06s` total** | **Persistent `.dqi` + `.meta` + `.fmask` (`681 MiB`)** | **`60 µs` `top` / `19.9 ms` `find` / `21.8 ms` `fuzzy`** |
+| **`dq -j 16`** | **`7.18s` walk (`1.22M/s`) / `10.22s` total** | **Persistent `.dqi` + `.meta` + `.fmask` (`685 MiB`)** | **`55 µs` `top` / `10.9 ms` `find` / `7.3 ms` `fuzzy`** |
 | `gdu` (`GOMAXPROCS=16`, v5.39.0) | `21.15s` | In-memory tree only | re-walk |
 | `diskus -j 16` (v0.9.0) | `24.10s` | Single total size only | re-walk |
 | `dua -t 16` (v3.1.0) | `34.86s` | Top-level aggregate only | re-walk |
@@ -102,24 +102,24 @@ Use `-i <path>` to target a specific `.dqi` file, `-x` (`--one-file-system`) to 
 
 ### 3. File Search & Fuzzy Search — macOS APFS (1.23M nodes, **12 threads**)
 
-| Query | `dq find` (SIMD substr) | **`dq fuzzy`** (`.fmask` bitmask) | `fff` (`neo_frizbee` fuzzy, 1.07M files) |
+| Query | `dq find` (SIMD substr) | **`dq fuzzy`** (`.fmask` v2 bitmask) | `fff` (`neo_frizbee` fuzzy, 1.07M files) |
 |---|---:|---:|---:|
-| `Cargo.toml` | `1.07 ms` | **`2.93 ms`** (`0.36 ms` on 58k git index) | `13.62 ms` (**`4.6×` slower**) |
-| `main.rs` | `1.09 ms` | **`2.67 ms`** (`0.52 ms` on 58k git index) | `77.54 ms` (**`29.1×` slower**) |
-| `config` | `1.42 ms` | **`3.67 ms`** (`0.38 ms` on 58k git index) | `53.44 ms` (**`14.6×` slower**) |
+| `Cargo.toml` | `1.39 ms` | **`2.47 ms`** (`0.80 ms` on 58k git index) | `13.62 ms` (**`5.5×` slower**) |
+| `main.rs` | `1.59 ms` | **`2.37 ms`** (`0.72 ms` on 58k git index) | `77.54 ms` (**`32.7×` slower**) |
+| `config` | `2.16 ms` | **`4.18 ms`** (`0.78 ms` on 58k git index) | `53.44 ms` (**`12.8×` slower**) |
 
-*(In-process mmap timings; `fff` exact-parity full scan on the same 1.07M-file tree took `5.63s` with its Zig `zlob` walker vs `dq` `4.99s` walk / `5.24s` total.)*
+*(In-process mmap timings; `fff` exact-parity full scan on the same 1.07M-file tree took `5.63s` with its Zig `zlob` walker vs `dq` `3.94s` walk / `4.31s` total.)*
 
-### 4. Git Indexing, `git-status`, Trigram `grep`, and Ops Analytics — macOS (**12 threads**)
+### 4. Git Indexing, `git-status`, Content `grep`, and Ops Analytics (macOS **12 threads** / Linux **16 threads**)
 
-| Operation | **`dq` (`-j 12`)** | Baseline (`12` threads where applicable) | Notes |
+| Operation | **`dq`** | Baseline (matched cores where applicable) | Notes |
 |---|---:|---:|---|
-| Git repo indexing (`Ethereum`, 58k tracked nodes) | **`9–31 ms`** (`--git --tracked-only`) | `fff` (`ripgrep`): `543 ms` / `fd -j 12`: `193 ms` | Zero-walk `.git/index` mmap |
-| `git status` (`erigon`, 8,479 tracked files) | **`10–62 ms`** (`26–84 ms` CLI) | `git status --porcelain`: `35–183 ms` | Exact `M=0 D=0 ?=0` parity |
-| Content grep (`BlockHeader`, 46k files / `447 MiB`) | **`4.15 ms`** (`24 ms` CLI) | `rg -j 12`: `1,228–4,582 ms` | `.trigram` = **`20.47 MiB` (`4.58%` of source)** |
-| Content grep (`ExecutionPayload`) | **`3.17 ms`** (`23 ms` CLI) | `rg -j 12`: `1,001–3,593 ms` | `~300×` faster via block postings |
-| Content grep (absent symbol, 0 hits) | **`0.17 ms`** (`20 ms` CLI) | `rg -j 12`: `992–2,149 ms` | `0` candidate files opened |
-| Snapshot `dq diff --json` (`1.23M` / `8.70M` nodes) | **`20.5 ms` / `36.8 ms`** (`26.5 ms` `--since 24h`) | full re-scan (`3.5–13s`) | Instant growth/shrink diff |
-| `dq stale --days 7 --json` (`1.23M` / `8.70M` nodes) | **`7.1 ms` / `72.2 ms`** | full `find -mtime` walk | Non-overlapping stale roots |
-| `dq recent --since 24h --json` (`8.70M` nodes) | **`53.2 ms`** | full `find -mtime` walk | Single-index recent writes |
-| `dq reclaim --json` (`1.23M` nodes) | **`5.1 ms`** | manual inode/CoW dedup | Hardlink + APFS CoW + Btrfs/XFS + ZFS snapshot aware |
+| Git repo indexing (`Ethereum`, 58k tracked nodes, macOS) | **`10 ms` walk / `87 ms` total** (`--git --tracked-only`) | `fff` (`ripgrep`): `543 ms` / `fd -j 12`: `193 ms` | Zero-walk `.git/index` mmap |
+| Git repo indexing (`rust-closure-proofs`, 60k tracked, Linux) | **`22 ms` walk / `46 ms` total** (`--tracked-only`) | full scan: `459 ms` (`--git`) | `2.93M entries/sec` |
+| `git status` (`erigon` 8.5k macOS / 60k Linux repo) | **`38 ms` / `50 ms`** | `git status --porcelain`: `35–183 ms` | Exact parity |
+| Content grep (`BlockHeader`, 46k files / `447 MiB`, macOS) | **`3.35 ms`** (`3.31 ms` on 60k Linux repo) | `rg -j 12`: `1,228–4,582 ms` | `.trigram` = **`20.47 MiB` (`4.58%` of source)** |
+| Content grep (`ExecutionPayload`, macOS) | **`4.11 ms`** (`0.81 ms` absent symbol) | `rg -j 12`: `992–3,593 ms` | `~300×` faster via block postings |
+| Snapshot `dq diff --json` (`1.23M` macOS / `8.75M` Linux) | **`3.12 ms` / `32.0 ms`** (`1.92 ms` / `20.7 ms` `--since 24h`) | full re-scan (`4.3–10.2s`) | Lockstep pruned DFS |
+| `dq stale --days 7 --json` (`1.23M` macOS / `8.75M` Linux) | **`3.79 ms` / `34.5 ms`** | full `find -mtime` walk | Parallel dir rollup |
+| `dq recent --since 24h --json` (`1.23M` macOS / `8.75M` Linux) | **`3.09 ms` / `23.9 ms`** | full `find -mtime` walk | Single-index recent writes |
+| `dq reclaim --json` (macOS 81k APFS CoW / Linux 6.45M ZFS) | **`691 ms` / `207 ms`** | manual inode/CoW/snapshot dedup | Live APFS CoW (`1,569` clones caught) + ZFS snapshots (`427 GiB` pinned) |
