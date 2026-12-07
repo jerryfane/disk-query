@@ -1,17 +1,22 @@
 use std::ffi::OsStr;
-use std::io;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::slice;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::FxHashMap;
 
-use crate::builder::{build_and_write_index, write_raw_index_v2, BuildSummary};
+use crate::builder::{build_and_write_index, BuildSummary};
 use crate::delta::{DeltaOverlay, NodeRef, OverlayNode};
 use crate::format::{
-    delta_path_for, DirRecord, MetaRecord, NodeRecord, FLAG_HARDLINK_DEDUP, FLAG_KIND_MASK,
-    HEADER_FLAG_NUL_DELIM_NAMES, KIND_DIR, KIND_FILE, KIND_OTHER, NO_NODE,
+    align_up_64, delta_path_for, fmask_path_for, meta_path_for, DirRecord, FileHeader, MetaRecord,
+    NodeRecord, FLAG_HARDLINK_DEDUP, FLAG_KIND_MASK, HEADER_FLAG_FMASK_V2,
+    HEADER_FLAG_NUL_DELIM_NAMES, KIND_DIR, KIND_FILE, KIND_OTHER, MAGIC, NO_NODE, VERSION,
 };
+use crate::fuzzy::char_mask_v2;
 use crate::index::{apply_signed_u32, apply_signed_u64, MmapIndex};
 use crate::scanner::{read_dir_entries, scan_tree, unpack_ref, ScanOptions, ROOT_REF};
 
@@ -29,6 +34,7 @@ pub struct UpdateStats {
     pub entries_removed: usize,
     pub entries_modified: usize,
     pub delta_bytes: u64,
+    pub root_alloc: u64,
     pub compacted: bool,
     pub duration_ms: u64,
 }
@@ -43,8 +49,22 @@ pub fn apply_delta_update(
     opts: &ScanOptions,
     new_event_id: u64,
 ) -> io::Result<UpdateStats> {
+    apply_delta_update_with_mode(index_path, events, opts, new_event_id, false)
+}
+
+/// Same as `apply_delta_update`, but when `isolate_heavy` is true (used by the long-lived
+/// `dq watch` daemon), full root rescans and auto-compactions run in a short-lived child
+/// `dq` process so the OS immediately reclaims 100% of their peak memory on exit instead
+/// of leaving multi-GB freed pages pinned in macOS `libmalloc`'s `Malloc Large (empty)` cache.
+pub fn apply_delta_update_with_mode(
+    index_path: &Path,
+    events: &[DirtyEvent],
+    opts: &ScanOptions,
+    new_event_id: u64,
+    isolate_heavy: bool,
+) -> io::Result<UpdateStats> {
     let start = Instant::now();
-    let idx = MmapIndex::open(index_path)?;
+    let idx = MmapIndex::open_without_fmask(index_path)?;
     let meta_mmap = idx.open_meta()?;
     let meta_slice = meta_mmap.as_ref().map(|m| idx.meta_slice(m));
     let root_path = idx.root_path();
@@ -65,6 +85,7 @@ pub fn apply_delta_update(
             delta.updated_at_unix = unix_now();
             stats.delta_bytes = delta.save(&delta_path_for(index_path))?;
         }
+        stats.root_alloc = live_totals(&idx, &delta, NodeRef::Base(0)).0;
         stats.duration_ms = start.elapsed().as_millis() as u64;
         return Ok(stats);
     }
@@ -191,8 +212,15 @@ pub fn apply_delta_update(
                 // Full root rescan requested (e.g. kernel dropped events across entire root)
                 drop(meta_mmap);
                 drop(idx);
-                let scan = scan_tree(&root_path, opts)?;
-                build_and_write_index(&scan, index_path, new_event_id)?;
+                if isolate_heavy && run_scan_subprocess(index_path, &root_path, opts).is_ok() {
+                    if let Ok(fresh) = MmapIndex::open_without_fmask(index_path) {
+                        stats.root_alloc = fresh.node_view(NodeRef::Base(0)).alloc;
+                    }
+                } else {
+                    let scan = scan_tree(&root_path, opts)?;
+                    let summary = build_and_write_index(&scan, index_path, new_event_id)?;
+                    stats.root_alloc = summary.total_alloc;
+                }
                 stats.subtrees_rescanned += 1;
                 stats.compacted = true;
                 stats.duration_ms = start.elapsed().as_millis() as u64;
@@ -451,13 +479,21 @@ pub fn apply_delta_update(
 
     let delta_path = delta_path_for(index_path);
     stats.delta_bytes = delta.save(&delta_path)?;
+    stats.root_alloc = live_totals(&idx, &delta, NodeRef::Base(0)).0;
 
     let should_compact = delta.should_compact();
     drop(meta_mmap);
     drop(idx);
 
     if should_compact {
-        let _ = compact_index(index_path)?;
+        if isolate_heavy && run_compact_subprocess(index_path).is_ok() {
+            if let Ok(fresh) = MmapIndex::open_without_fmask(index_path) {
+                stats.root_alloc = fresh.node_view(NodeRef::Base(0)).alloc;
+            }
+        } else {
+            let summary = compact_index(index_path)?;
+            stats.root_alloc = summary.total_alloc;
+        }
         stats.compacted = true;
         stats.delta_bytes = 0;
     }
@@ -466,38 +502,228 @@ pub fn apply_delta_update(
     Ok(stats)
 }
 
+fn run_compact_subprocess(index_path: &Path) -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let status = Command::new(exe)
+        .arg("-i")
+        .arg(index_path)
+        .arg("compact")
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("dq compact subprocess exited with {status}"),
+        ))
+    }
+}
+
+pub(crate) fn run_delta_subprocess(
+    index_path: &Path,
+    events: &[DirtyEvent],
+    opts: &ScanOptions,
+    new_event_id: u64,
+) -> io::Result<UpdateStats> {
+    use std::process::Stdio;
+
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("-i")
+        .arg(index_path)
+        .arg("_apply-events")
+        .arg("--cursor")
+        .arg(new_event_id.to_string())
+        .arg("--threads")
+        .arg(opts.threads.max(1).to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    if opts.one_file_system {
+        cmd.arg("-x");
+    }
+    if !opts.skip_private {
+        cmd.arg("--include-private");
+    }
+    if !opts.skip_virtual_fs {
+        cmd.arg("--no-skip-virtual");
+    }
+    for ex in &opts.exclude_paths {
+        cmd.arg("--exclude").arg(ex);
+    }
+
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut w = BufWriter::new(&mut stdin);
+        for ev in events {
+            let flag = if ev.rescan_subtree { b'R' } else { b'D' };
+            w.write_all(&[flag])?;
+            w.write_all(ev.path.as_os_str().as_bytes())?;
+            w.write_all(&[0u8])?;
+        }
+        w.flush()?;
+    }
+
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("dq _apply-events subprocess exited with {}", output.status),
+        ));
+    }
+
+    let line = std::str::from_utf8(&output.stdout)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 from _apply-events"))?
+        .lines()
+        .last()
+        .unwrap_or("")
+        .trim();
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    if cols.len() != 9 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected _apply-events output: {line:?}"),
+        ));
+    }
+    let parse_usize = |s: &str| {
+        s.parse::<usize>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad usize"))
+    };
+    let parse_u64 = |s: &str| {
+        s.parse::<u64>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad u64"))
+    };
+    Ok(UpdateStats {
+        dirty_dirs_processed: parse_usize(cols[0])?,
+        subtrees_rescanned: parse_usize(cols[1])?,
+        entries_added: parse_usize(cols[2])?,
+        entries_removed: parse_usize(cols[3])?,
+        entries_modified: parse_usize(cols[4])?,
+        delta_bytes: parse_u64(cols[5])?,
+        root_alloc: parse_u64(cols[6])?,
+        compacted: cols[7] == "1",
+        duration_ms: parse_u64(cols[8])?,
+    })
+}
+
+pub(crate) fn run_scan_subprocess(
+    index_path: &Path,
+    root_path: &Path,
+    opts: &ScanOptions,
+) -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("-i")
+        .arg(index_path)
+        .arg("scan")
+        .arg(root_path)
+        .arg("--no-watch")
+        .arg("--threads")
+        .arg(opts.threads.max(1).to_string());
+    if opts.one_file_system {
+        cmd.arg("-x");
+    }
+    if !opts.skip_private {
+        cmd.arg("--include-private");
+    }
+    if !opts.skip_virtual_fs {
+        cmd.arg("--no-skip-virtual");
+    }
+    for ex in &opts.exclude_paths {
+        cmd.arg("--exclude").arg(ex);
+    }
+    let status = cmd.status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("dq scan subprocess exited with {status}"),
+        ))
+    }
+}
+
 /// Compact `base .dqi + .delta` into a fresh, clean, pre-sorted `DQI2` index and delete `.delta`.
+/// Streams `.meta`, `.fmask`, and `names` directly to disk during BFS and queues only directories,
+/// cutting peak compaction memory by ~2.5-3x compared to buffering every section in RAM.
 pub fn compact_index(index_path: &Path) -> io::Result<BuildSummary> {
     let start = Instant::now();
-    let idx = MmapIndex::open(index_path)?;
+    let idx = MmapIndex::open_without_fmask(index_path)?;
     let meta_mmap = idx.open_meta()?;
     let meta_slice = meta_mmap.as_ref().map(|m| idx.meta_slice(m));
     let last_event_id = idx.effective_last_event_id();
-    let header_flags = idx.header().flags | HEADER_FLAG_NUL_DELIM_NAMES;
+    let header_flags = idx.header().flags | HEADER_FLAG_NUL_DELIM_NAMES | HEADER_FLAG_FMASK_V2;
     let root_dev = idx.header().root_dev;
     let root_path_bytes = idx.root_path_bytes().to_vec();
+
+    if let Some(parent) = index_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let pid = std::process::id();
+    let meta_path = meta_path_for(index_path);
+    let fmask_path = fmask_path_for(index_path);
+    let tmp_main = index_path.with_extension(format!("dqi.tmp.{pid}"));
+    let tmp_meta = meta_path.with_extension(format!("meta.tmp.{pid}"));
+    let tmp_fmask = fmask_path.with_extension(format!("fmask.tmp.{pid}"));
+    let tmp_names = index_path.with_extension(format!("names.tmp.{pid}"));
+
+    struct CompactTmpGuard {
+        paths: [PathBuf; 4],
+        armed: bool,
+    }
+    impl Drop for CompactTmpGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                for p in &self.paths {
+                    let _ = std::fs::remove_file(p);
+                }
+            } else {
+                // Always clean up the temporary names stream file.
+                let _ = std::fs::remove_file(&self.paths[3]);
+            }
+        }
+    }
+    let mut tmp_guard = CompactTmpGuard {
+        paths: [
+            tmp_main.clone(),
+            tmp_meta.clone(),
+            tmp_fmask.clone(),
+            tmp_names.clone(),
+        ],
+        armed: true,
+    };
+
+    let mut meta_writer = BufWriter::with_capacity(256 * 1024, File::create(&tmp_meta)?);
+    let mut fmask_writer = BufWriter::with_capacity(256 * 1024, File::create(&tmp_fmask)?);
+    let mut names_writer = BufWriter::with_capacity(256 * 1024, File::create(&tmp_names)?);
+    let mut names_len: u64 = 0;
 
     let est_nodes = idx.header().node_count as usize;
     let est_dirs = idx.header().dir_count as usize;
     let mut final_nodes: Vec<NodeRecord> = Vec::with_capacity(est_nodes);
     let mut final_dirs: Vec<DirRecord> = Vec::with_capacity(est_dirs);
-    let mut final_meta: Vec<MetaRecord> = Vec::with_capacity(est_nodes);
-    let mut final_names: Vec<u8> = Vec::with_capacity(idx.names_slab().len() + 4096);
 
     let push_one = |src: NodeRef,
                     final_parent: u32,
                     final_nodes: &mut Vec<NodeRecord>,
                     final_dirs: &mut Vec<DirRecord>,
-                    final_meta: &mut Vec<MetaRecord>,
-                    final_names: &mut Vec<u8>|
-     -> u32 {
+                    meta_writer: &mut BufWriter<File>,
+                    fmask_writer: &mut BufWriter<File>,
+                    names_writer: &mut BufWriter<File>,
+                    names_len: &mut u64|
+     -> io::Result<(u32, bool)> {
         let v = idx.node_view(src);
         let name = idx.name_bytes(src);
-        let off = final_names.len() as u64;
-        final_names.extend_from_slice(name);
-        final_names.push(0);
+        let off = *names_len;
+        names_writer.write_all(name)?;
+        names_writer.write_all(&[0u8])?;
+        *names_len += name.len() as u64 + 1;
 
-        let dir_idx = if v.is_dir() {
+        let is_dir = v.is_dir();
+        let dir_idx = if is_dir {
             let di = final_dirs.len() as u32;
             final_dirs.push(DirRecord {
                 first_child: 0,
@@ -511,13 +737,14 @@ pub fn compact_index(index_path: &Path) -> io::Result<BuildSummary> {
         };
 
         let fid = final_nodes.len() as u32;
+        let flags = v.flags & !crate::format::FLAG_DIR_UNSORTED;
         final_nodes.push(NodeRecord {
             parent: final_parent,
             dir_idx,
             name_meta: NodeRecord::pack_name_meta(
                 off,
                 name.len().min(u16::MAX as usize) as u16,
-                v.flags & !crate::format::FLAG_DIR_UNSORTED,
+                flags,
             ),
             alloc: v.alloc,
             size: v.size,
@@ -535,24 +762,39 @@ pub fn compact_index(index_path: &Path) -> io::Result<BuildSummary> {
                 (on.mtime_sec, on.inode, on.dev)
             }
         };
-        final_meta.push(MetaRecord {
+        let meta_rec = MetaRecord {
             mtime_sec,
             inode,
             dev,
-        });
-        fid
+        };
+        let meta_raw = unsafe {
+            slice::from_raw_parts(
+                &meta_rec as *const MetaRecord as *const u8,
+                std::mem::size_of::<MetaRecord>(),
+            )
+        };
+        meta_writer.write_all(meta_raw)?;
+
+        let mask = char_mask_v2(name, v.is_file());
+        fmask_writer.write_all(&mask.to_ne_bytes())?;
+        Ok((fid, is_dir))
     };
 
-    let root_fid = push_one(
+    let (root_fid, root_is_dir) = push_one(
         NodeRef::Base(0),
         NO_NODE,
         &mut final_nodes,
         &mut final_dirs,
-        &mut final_meta,
-        &mut final_names,
-    );
-    let mut queue: Vec<(NodeRef, u32)> = Vec::with_capacity(est_nodes);
-    queue.push((NodeRef::Base(0), root_fid));
+        &mut meta_writer,
+        &mut fmask_writer,
+        &mut names_writer,
+        &mut names_len,
+    )?;
+    // Queue ONLY directories (skips ~90% leaf files -> ~10x smaller queue & far fewer lookups).
+    let mut queue: Vec<(NodeRef, u32)> = Vec::with_capacity(est_dirs);
+    if root_is_dir {
+        queue.push((NodeRef::Base(0), root_fid));
+    }
     let mut head = 0usize;
 
     while head < queue.len() {
@@ -575,35 +817,103 @@ pub fn compact_index(index_path: &Path) -> io::Result<BuildSummary> {
                 final_dirs[didx as usize].child_count = kids.len() as u32;
             }
             for c_src in kids {
-                let c_fid = push_one(
+                let (c_fid, c_is_dir) = push_one(
                     c_src,
                     fid_u,
                     &mut final_nodes,
                     &mut final_dirs,
-                    &mut final_meta,
-                    &mut final_names,
-                );
-                queue.push((c_src, c_fid));
+                    &mut meta_writer,
+                    &mut fmask_writer,
+                    &mut names_writer,
+                    &mut names_len,
+                )?;
+                if c_is_dir {
+                    queue.push((c_src, c_fid));
+                }
             }
         }
     }
+
+    drop(queue);
+    meta_writer.flush()?;
+    fmask_writer.flush()?;
+    names_writer.flush()?;
+    drop(meta_writer);
+    drop(fmask_writer);
+    drop(names_writer);
 
     let elapsed = start.elapsed().as_millis() as u64;
     drop(meta_mmap);
     drop(idx);
 
-    let (index_bytes, meta_bytes) = write_raw_index_v2(
-        index_path,
-        &root_path_bytes,
-        &final_nodes,
-        &final_dirs,
-        &final_meta,
-        &final_names,
-        header_flags,
+    let root_path_offset = std::mem::size_of::<FileHeader>() as u64;
+    let nodes_offset = align_up_64(root_path_offset + root_path_bytes.len() as u64);
+    let nodes_bytes_len = (final_nodes.len() * std::mem::size_of::<NodeRecord>()) as u64;
+    let dirs_offset = align_up_64(nodes_offset + nodes_bytes_len);
+    let dirs_bytes_len = (final_dirs.len() * std::mem::size_of::<DirRecord>()) as u64;
+    let names_offset = align_up_64(dirs_offset + dirs_bytes_len);
+    let index_bytes = names_offset + names_len;
+    let meta_bytes = (final_nodes.len() * std::mem::size_of::<MetaRecord>()) as u64;
+
+    let header = FileHeader {
+        magic: MAGIC,
+        version: VERSION,
+        flags: header_flags,
+        node_count: final_nodes.len() as u64,
+        dir_count: final_dirs.len() as u64,
+        root_path_offset,
+        root_path_len: root_path_bytes.len() as u64,
+        nodes_offset,
+        dirs_offset,
+        names_offset,
+        names_len,
+        built_at_unix: unix_now(),
         last_event_id,
         root_dev,
-        elapsed,
-    )?;
+        scan_duration_ms: elapsed,
+        _reserved: [0; 2],
+    };
+
+    {
+        let mut f = File::create(&tmp_main)?;
+        let mut preamble = Vec::with_capacity(nodes_offset as usize);
+        let header_bytes = unsafe {
+            slice::from_raw_parts(
+                &header as *const FileHeader as *const u8,
+                std::mem::size_of::<FileHeader>(),
+            )
+        };
+        preamble.extend_from_slice(header_bytes);
+        preamble.extend_from_slice(&root_path_bytes);
+        preamble.resize(nodes_offset as usize, 0);
+        f.write_all(&preamble)?;
+
+        let nodes_bytes = unsafe {
+            slice::from_raw_parts(
+                final_nodes.as_ptr() as *const u8,
+                final_nodes.len() * std::mem::size_of::<NodeRecord>(),
+            )
+        };
+        f.write_all(nodes_bytes)?;
+        write_zero_pad(&mut f, dirs_offset - (nodes_offset + nodes_bytes_len))?;
+
+        let dirs_bytes = unsafe {
+            slice::from_raw_parts(
+                final_dirs.as_ptr() as *const u8,
+                final_dirs.len() * std::mem::size_of::<DirRecord>(),
+            )
+        };
+        f.write_all(dirs_bytes)?;
+        write_zero_pad(&mut f, names_offset - (dirs_offset + dirs_bytes_len))?;
+
+        let mut names_in = File::open(&tmp_names)?;
+        io::copy(&mut names_in, &mut f)?;
+    }
+
+    std::fs::rename(&tmp_meta, &meta_path)?;
+    std::fs::rename(&tmp_fmask, &fmask_path)?;
+    std::fs::rename(&tmp_main, index_path)?;
+    tmp_guard.armed = false;
     let _ = std::fs::remove_file(delta_path_for(index_path));
 
     let root_dir = if final_nodes[0].dir_idx != NO_NODE {
@@ -622,6 +932,17 @@ pub fn compact_index(index_path: &Path) -> io::Result<BuildSummary> {
         index_bytes,
         meta_bytes,
     })
+}
+
+fn write_zero_pad<W: Write>(w: &mut W, count: u64) -> io::Result<()> {
+    const ZEROS: [u8; 64] = [0u8; 64];
+    let mut rem = count as usize;
+    while rem > 0 {
+        let n = rem.min(ZEROS.len());
+        w.write_all(&ZEROS[..n])?;
+        rem -= n;
+    }
+    Ok(())
 }
 
 fn lookup_live_dir(idx: &MmapIndex, delta: &DeltaOverlay, dir_path: &Path) -> Option<NodeRef> {
@@ -910,7 +1231,9 @@ fn graft_overlay_subtree(
     dir_path: &Path,
     opts: &ScanOptions,
 ) -> io::Result<(NodeRef, u64, u64, u32, u32, usize)> {
-    let scan = scan_tree(dir_path, opts)?;
+    let mut subtree_opts = opts.clone();
+    subtree_opts.threads = opts.threads.clamp(1, 4);
+    let scan = scan_tree(dir_path, &subtree_opts)?;
     let n = scan.total_nodes;
     if n == 0 {
         return Err(io::Error::new(io::ErrorKind::NotFound, "empty subtree scan"));

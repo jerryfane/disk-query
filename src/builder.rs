@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::slice;
@@ -204,7 +204,8 @@ pub fn build_and_write_index(
     let mut final_meta: Vec<MetaRecord> = Vec::with_capacity(reachable_n);
     let mut final_names: Vec<u8> = Vec::with_capacity(total_name_bytes);
 
-    let mut emit_queue: Vec<(u32, u32)> = Vec::with_capacity(reachable_n);
+    // Only non-empty directories need BFS expansion (skips ~90% leaf files, cutting queue memory ~10x).
+    let mut emit_queue: Vec<(u32, u32)> = Vec::with_capacity(est_dirs);
 
     let push_node = |temp_id: usize,
                      final_parent: u32,
@@ -287,7 +288,9 @@ pub fn build_and_write_index(
                     &mut final_meta,
                     &mut final_names,
                 );
-                emit_queue.push((c_temp, c_final));
+                if csr_start[c_temp as usize + 1] > csr_start[c_temp as usize] {
+                    emit_queue.push((c_temp, c_final));
+                }
             }
         }
     }
@@ -435,20 +438,14 @@ pub fn write_raw_index_v2(
         });
 
         let fmask_handle = s.spawn(|| -> io::Result<()> {
-            let mut masks: Vec<u64> = Vec::with_capacity(nodes.len());
+            let mut w = BufWriter::with_capacity(256 * 1024, File::create(&tmp_fmask)?);
             for n in nodes {
                 let off = n.name_offset() as usize;
                 let len = n.name_len() as usize;
-                masks.push(char_mask_v2(&names[off..off + len], n.is_file()));
+                let mask = char_mask_v2(&names[off..off + len], n.is_file());
+                w.write_all(&mask.to_ne_bytes())?;
             }
-            let mut f = File::create(&tmp_fmask)?;
-            let raw = unsafe {
-                slice::from_raw_parts(
-                    masks.as_ptr() as *const u8,
-                    masks.len() * std::mem::size_of::<u64>(),
-                )
-            };
-            f.write_all(raw)?;
+            w.flush()?;
             Ok(())
         });
 

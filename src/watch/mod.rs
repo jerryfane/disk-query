@@ -7,16 +7,60 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::builder::build_and_write_index;
-use crate::delta::NodeRef;
 use crate::format::format_bytes;
 use crate::index::MmapIndex;
 use crate::scanner::{scan_tree, ScanOptions};
-use crate::updater::{apply_delta_update, DirtyEvent};
+use crate::updater::{
+    apply_delta_update, apply_delta_update_with_mode, run_delta_subprocess, run_scan_subprocess,
+    DirtyEvent, UpdateStats,
+};
 
 #[cfg(target_os = "macos")]
 pub mod macos_fsevents;
 #[cfg(target_os = "linux")]
 pub mod linux_watch;
+
+/// Run a daemon delta flush inside a short-lived child `dq _apply-events` process so the OS
+/// immediately reclaims 100% of mmap, heap, and macOS xzone `Malloc Large (empty)` pages
+/// after every flush and auto-compaction. Falls back to in-process only if spawning fails.
+fn apply_watch_batch(
+    index_path: &Path,
+    batch: &[DirtyEvent],
+    opts: &ScanOptions,
+    new_event_id: u64,
+) -> io::Result<UpdateStats> {
+    match run_delta_subprocess(index_path, batch, opts, new_event_id) {
+        Ok(stats) => Ok(stats),
+        Err(_) => {
+            let stats = apply_delta_update_with_mode(index_path, batch, opts, new_event_id, true)?;
+            reclaim_allocator_memory();
+            Ok(stats)
+        }
+    }
+}
+
+/// Ask the platform allocator to return freed pages back to the OS immediately.
+/// On macOS, libmalloc otherwise caches freed Malloc Large/Small regions resident
+/// for the lifetime of a long-running daemon.
+fn reclaim_allocator_memory() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        extern "C" {
+            fn malloc_zone_pressure_relief(
+                zone: *mut libc::c_void,
+                goal: libc::size_t,
+            ) -> libc::size_t;
+        }
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        malloc_trim(0);
+    }
+}
 
 /// Capture the current platform journal cursor *before* running a full scan so that
 /// zero filesystem mutations are lost between scan start and the next incremental update.
@@ -58,7 +102,7 @@ pub fn update_once(
         return Ok(());
     }
 
-    let idx = MmapIndex::open(index_path)?;
+    let idx = MmapIndex::open_without_fmask(index_path)?;
     let prev_event_id = idx.effective_last_event_id();
     drop(idx);
 
@@ -79,8 +123,6 @@ pub fn update_once(
                 return Ok(());
             }
             let stats = apply_delta_update(index_path, &events, opts, new_event_id)?;
-            let idx_after = MmapIndex::open(index_path)?;
-            let root_v = idx_after.node_view(NodeRef::Base(0));
             eprintln!(
                 "Delta FSEvents update complete in {} ms: {} dirty dirs ({} subtrees), +{} -{} ~{} entries | delta {} -> {} alloc{}",
                 t0.elapsed().as_millis(),
@@ -90,7 +132,7 @@ pub fn update_once(
                 stats.entries_removed,
                 stats.entries_modified,
                 format_bytes(stats.delta_bytes),
-                format_bytes(root_v.alloc),
+                format_bytes(stats.root_alloc),
                 if stats.compacted { " [auto-compacted]" } else { "" }
             );
             return Ok(());
@@ -111,17 +153,16 @@ pub fn update_once(
                 }
                 let next_gen = prev_event_id.wrapping_add(1);
                 let stats = apply_delta_update(index_path, &events, opts, next_gen)?;
-                let idx_after = MmapIndex::open(index_path)?;
-                let root_v = idx_after.node_view(NodeRef::Base(0));
                 eprintln!(
-                    "Delta ZFS diff update complete in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc",
+                    "Delta ZFS diff update complete in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc{}",
                     t0.elapsed().as_millis(),
                     stats.dirty_dirs_processed,
                     stats.entries_added,
                     stats.entries_removed,
                     stats.entries_modified,
                     format_bytes(stats.delta_bytes),
-                    format_bytes(root_v.alloc),
+                    format_bytes(stats.root_alloc),
+                    if stats.compacted { " [auto-compacted]" } else { "" }
                 );
                 return Ok(());
             }
@@ -159,20 +200,36 @@ pub fn run_watch_daemon(
     let flush_interval = Duration::from_secs(flush_interval_secs.max(1));
 
     if !index_path.exists() {
-        let cursor = current_journal_cursor();
-        let scan = scan_tree(&canonical_root, opts)?;
-        let summary = build_and_write_index(&scan, index_path, cursor)?;
-        eprintln!(
-            "[dq watch] Initial scan: {} nodes ({} alloc) in {} ms",
-            summary.node_count,
-            format_bytes(summary.total_alloc),
-            scan.duration_ms
-        );
+        let t0 = Instant::now();
+        if run_scan_subprocess(index_path, &canonical_root, opts).is_ok() {
+            if let Ok(fresh) = MmapIndex::open_without_fmask(index_path) {
+                let root_v = fresh.node_view(crate::delta::NodeRef::Base(0));
+                eprintln!(
+                    "[dq watch] Initial scan (isolated): {} nodes ({} alloc) in {} ms",
+                    fresh.header().node_count,
+                    format_bytes(root_v.alloc),
+                    t0.elapsed().as_millis()
+                );
+            }
+        } else {
+            let cursor = current_journal_cursor();
+            let scan = scan_tree(&canonical_root, opts)?;
+            let summary = build_and_write_index(&scan, index_path, cursor)?;
+            eprintln!(
+                "[dq watch] Initial scan: {} nodes ({} alloc) in {} ms",
+                summary.node_count,
+                format_bytes(summary.total_alloc),
+                scan.duration_ms
+            );
+            drop(scan);
+            reclaim_allocator_memory();
+        }
     }
 
-    let idx = MmapIndex::open(index_path)?;
+    let idx = MmapIndex::open_without_fmask(index_path)?;
     let initial_cursor = idx.effective_last_event_id();
     drop(idx);
+    reclaim_allocator_memory();
 
     let pending: Arc<Mutex<Vec<DirtyEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
@@ -210,9 +267,9 @@ pub fn run_watch_daemon(
             let cur_id = latest_id
                 .load(Ordering::Acquire)
                 .max(macos_fsevents::current_event_id());
-            let stats = apply_delta_update(index_path, &batch, opts, cur_id)?;
-            let idx_after = MmapIndex::open(index_path)?;
-            let root_v = idx_after.node_view(NodeRef::Base(0));
+            let stats = apply_watch_batch(index_path, &batch, opts, cur_id)?;
+            drop(batch);
+            reclaim_allocator_memory();
             eprintln!(
                 "[dq watch] Delta flush in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc{}",
                 t0.elapsed().as_millis(),
@@ -221,7 +278,7 @@ pub fn run_watch_daemon(
                 stats.entries_removed,
                 stats.entries_modified,
                 format_bytes(stats.delta_bytes),
-                format_bytes(root_v.alloc),
+                format_bytes(stats.root_alloc),
                 if stats.compacted { " [auto-compacted]" } else { "" }
             );
         }
@@ -243,18 +300,19 @@ pub fn run_watch_daemon(
                 if let Some(events) = linux_watch::zfs_diff_dirty_dirs(ds)? {
                     if !events.is_empty() {
                         gen = gen.wrapping_add(1);
-                        let stats = apply_delta_update(index_path, &events, opts, gen)?;
-                        let idx_after = MmapIndex::open(index_path)?;
-                        let root_v = idx_after.node_view(NodeRef::Base(0));
+                        let stats = apply_watch_batch(index_path, &events, opts, gen)?;
+                        drop(events);
+                        reclaim_allocator_memory();
                         eprintln!(
-                            "[dq watch] ZFS delta flush in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc",
+                            "[dq watch] ZFS delta flush in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc{}",
                             t0.elapsed().as_millis(),
                             stats.dirty_dirs_processed,
                             stats.entries_added,
                             stats.entries_removed,
                             stats.entries_modified,
                             format_bytes(stats.delta_bytes),
-                            format_bytes(root_v.alloc),
+                            format_bytes(stats.root_alloc),
+                            if stats.compacted { " [auto-compacted]" } else { "" }
                         );
                     }
                 }
@@ -283,18 +341,19 @@ pub fn run_watch_daemon(
                 }
                 let t0 = Instant::now();
                 gen = gen.wrapping_add(1);
-                let stats = apply_delta_update(index_path, &batch, opts, gen)?;
-                let idx_after = MmapIndex::open(index_path)?;
-                let root_v = idx_after.node_view(NodeRef::Base(0));
+                let stats = apply_watch_batch(index_path, &batch, opts, gen)?;
+                drop(batch);
+                reclaim_allocator_memory();
                 eprintln!(
-                    "[dq watch] fanotify delta flush in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc",
+                    "[dq watch] fanotify delta flush in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc{}",
                     t0.elapsed().as_millis(),
                     stats.dirty_dirs_processed,
                     stats.entries_added,
                     stats.entries_removed,
                     stats.entries_modified,
                     format_bytes(stats.delta_bytes),
-                    format_bytes(root_v.alloc),
+                    format_bytes(stats.root_alloc),
+                    if stats.compacted { " [auto-compacted]" } else { "" }
                 );
             }
         }
@@ -306,15 +365,30 @@ pub fn run_watch_daemon(
         let mut gen = initial_cursor;
         loop {
             std::thread::sleep(flush_interval);
-            let scan = scan_tree(&canonical_root, opts)?;
-            gen = gen.wrapping_add(1);
-            let summary = build_and_write_index(&scan, index_path, gen)?;
-            eprintln!(
-                "[dq watch] Periodic refresh: {} nodes ({} alloc) in {} ms",
-                summary.node_count,
-                format_bytes(summary.total_alloc),
-                scan.duration_ms
-            );
+            let t0 = Instant::now();
+            if run_scan_subprocess(index_path, &canonical_root, opts).is_ok() {
+                if let Ok(fresh) = MmapIndex::open_without_fmask(index_path) {
+                    let root_v = fresh.node_view(crate::delta::NodeRef::Base(0));
+                    eprintln!(
+                        "[dq watch] Periodic refresh (isolated): {} nodes ({} alloc) in {} ms",
+                        fresh.header().node_count,
+                        format_bytes(root_v.alloc),
+                        t0.elapsed().as_millis()
+                    );
+                }
+            } else {
+                let scan = scan_tree(&canonical_root, opts)?;
+                gen = gen.wrapping_add(1);
+                let summary = build_and_write_index(&scan, index_path, gen)?;
+                eprintln!(
+                    "[dq watch] Periodic refresh: {} nodes ({} alloc) in {} ms",
+                    summary.node_count,
+                    format_bytes(summary.total_alloc),
+                    scan.duration_ms
+                );
+                drop(scan);
+                reclaim_allocator_memory();
+            }
         }
     }
 
@@ -325,6 +399,8 @@ pub fn run_watch_daemon(
             std::thread::sleep(flush_interval);
             let scan = scan_tree(&canonical_root, opts)?;
             let _ = build_and_write_index(&scan, index_path, 0)?;
+            drop(scan);
+            reclaim_allocator_memory();
         }
     }
 }

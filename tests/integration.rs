@@ -84,6 +84,7 @@ fn dqi2_scan_delta_overlay_queries_and_compaction() {
     assert!(idx2.overlay().is_some());
     assert_eq!(idx2.effective_last_event_id(), 99);
     assert_eq!(idx2.node_view(NodeRef::Base(0)).size, 290_000);
+    assert_eq!(stats.root_alloc, idx2.node_view(NodeRef::Base(0)).alloc);
 
     let top2 = idx2.top(NodeRef::Base(0), 10, true, false, false, false);
     assert_eq!(idx2.name_bytes(top2[0]), b"beta");
@@ -99,17 +100,67 @@ fn dqi2_scan_delta_overlay_queries_and_compaction() {
     assert_eq!(idx2.find("deep", NodeRef::Base(0), 0, 10, true, false).len(), 0);
     drop(idx2);
 
-    // Now compact base + delta into clean DQI2 and verify `.delta` disappears!
+    // Now compact base + delta into clean DQI2 (streaming .meta/.fmask/names) and verify `.delta` disappears!
     let compacted = compact_index(&idx_path).unwrap();
     assert_eq!(compacted.total_size, 290_000);
     assert!(!delta_path_for(&idx_path).exists());
 
     let idx3 = MmapIndex::open(&idx_path).unwrap();
     assert!(idx3.overlay().is_none());
+    assert!(idx3.fmasks().is_some());
     assert_eq!(idx3.effective_last_event_id(), 99);
     assert_eq!(idx3.node_view(NodeRef::Base(0)).size, 290_000);
+    assert_eq!(idx3.node_view(NodeRef::Base(0)).alloc, compacted.total_alloc);
     assert!(idx3.lookup_path(&root.join("beta/gamma/huge.bin")).is_some());
     assert!(idx3.lookup_path(&root.join("alpha/nested/deep.bin")).is_none());
+    let fuzzy_hits = dq::fuzzy::fuzzy_search(&idx3, "gamma/huge.bin", 10, true, Some(0), Some(2));
+    assert_eq!(fuzzy_hits.len(), 1);
+    assert_eq!(idx3.name_bytes(fuzzy_hits[0].node), b"huge.bin");
+    let meta_mmap = idx3.open_meta().unwrap().expect("meta sidecar after compact");
+    assert_eq!(idx3.meta_slice(&meta_mmap).len(), idx3.header().node_count as usize);
+
+    // Verify open_without_fmask skips fmask mmap cleanly
+    let idx_no_fmask = MmapIndex::open_without_fmask(&idx_path).unwrap();
+    assert!(idx_no_fmask.fmasks().is_none());
+    assert_eq!(idx_no_fmask.node_view(NodeRef::Base(0)).size, 290_000);
+    drop(idx_no_fmask);
+    drop(idx3);
+
+    // Verify isolated `_apply-events` subprocess protocol used by `dq watch`
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::{Command, Stdio};
+    write_bytes(root.join("beta/subproc_added.bin"), 10_000);
+    let bin = env!("CARGO_BIN_EXE_dq");
+    let mut child = Command::new(bin)
+        .args(["-i", idx_path.to_str().unwrap(), "_apply-events", "--cursor", "123"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&[b'D']).unwrap();
+        stdin.write_all(root.join("beta").as_os_str().as_bytes()).unwrap();
+        stdin.write_all(&[0u8]).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "_apply-events failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cols: Vec<&str> = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .trim()
+        .split_whitespace()
+        .collect();
+    assert_eq!(cols.len(), 9, "unexpected _apply-events output: {:?}", cols);
+    assert_eq!(cols[0], "1"); // 1 dirty dir
+    assert_eq!(cols[2], "1"); // 1 entry added
+    let idx4 = MmapIndex::open(&idx_path).unwrap();
+    assert_eq!(idx4.effective_last_event_id(), 123);
+    assert_eq!(idx4.node_view(NodeRef::Base(0)).size, 300_000);
+    assert!(idx4.lookup_path(&root.join("beta/subproc_added.bin")).is_some());
 }
 
 #[cfg(target_os = "macos")]

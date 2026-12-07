@@ -60,6 +60,16 @@ pub struct MmapIndex {
 
 impl MmapIndex {
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_impl(path, true)
+    }
+
+    /// Open the index without mapping the `.fmask` fuzzy-search sidecar (saves ~184 MB of VM
+    /// mapping during delta updates and compaction where fuzzy masks are not read).
+    pub fn open_without_fmask(path: &Path) -> io::Result<Self> {
+        Self::open_impl(path, false)
+    }
+
+    fn open_impl(path: &Path, map_fmask: bool) -> io::Result<Self> {
         let file = File::open(path)?;
         let mmap = unsafe { Mmap::map(&file)? };
         if mmap.len() < std::mem::size_of::<FileHeader>() {
@@ -97,12 +107,16 @@ impl MmapIndex {
         let overlay =
             DeltaOverlay::load(&delta_path, header.built_at_unix, header.node_count).unwrap_or(None);
 
-        let fmask_path = fmask_path_for(path);
-        let expected_fmask_len = (header.node_count as usize) * std::mem::size_of::<u64>();
-        let fmask_mmap = File::open(&fmask_path)
-            .ok()
-            .and_then(|f| unsafe { Mmap::map(&f).ok() })
-            .filter(|m| m.len() == expected_fmask_len && (m.as_ptr() as usize) % 8 == 0);
+        let fmask_mmap = if map_fmask {
+            let fmask_path = fmask_path_for(path);
+            let expected_fmask_len = (header.node_count as usize) * std::mem::size_of::<u64>();
+            File::open(&fmask_path)
+                .ok()
+                .and_then(|f| unsafe { Mmap::map(&f).ok() })
+                .filter(|m| m.len() == expected_fmask_len && (m.as_ptr() as usize) % 8 == 0)
+        } else {
+            None
+        };
 
         Ok(Self {
             mmap,

@@ -127,6 +127,24 @@ enum Commands {
     /// Compact base .dqi + sidecar .delta into a fresh pre-sorted DQI2 index
     Compact,
 
+    /// Internal worker used by `dq watch` to apply a batch of dirty directory events in a
+    /// short-lived process so the OS immediately reclaims 100% of delta/compaction memory.
+    #[command(name = "_apply-events", hide = true)]
+    ApplyEvents {
+        #[arg(long, default_value_t = 0)]
+        cursor: u64,
+        #[arg(short = 'x', long)]
+        one_file_system: bool,
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+        #[arg(long = "exclude")]
+        exclude: Vec<PathBuf>,
+        #[arg(long)]
+        include_private: bool,
+        #[arg(long)]
+        no_skip_virtual: bool,
+    },
+
     /// Background incremental daemon that flushes tiny .delta overlays every --interval seconds
     Watch {
         /// Root directory to index and watch
@@ -189,6 +207,30 @@ enum Commands {
     Stat {
         /// Path inside the index (defaults to index root)
         path: Option<PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Instant direct-children directory listing for interactive browsing (sorted & sliced server-side)
+    Ls {
+        /// Path inside the index (defaults to index root)
+        path: Option<PathBuf>,
+        /// Sort key: name, size, mtime, or type
+        #[arg(long, default_value = "name")]
+        sort: String,
+        /// Sort descending instead of ascending
+        #[arg(long)]
+        desc: bool,
+        /// Group directories before files/symlinks (pass --dirs-first=false to disable)
+        #[arg(long, default_value_t = true)]
+        dirs_first: bool,
+        /// Skip this many entries after sorting
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Maximum entries to emit
+        #[arg(short = 'n', long, default_value_t = 100000)]
+        limit: usize,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -950,6 +992,61 @@ fn run() -> Result<(), String> {
             );
         }
 
+        Commands::ApplyEvents {
+            cursor,
+            one_file_system,
+            threads,
+            exclude,
+            include_private,
+            no_skip_virtual,
+        } => {
+            use std::ffi::OsStr;
+            use std::io::Read;
+
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), None, false)?;
+            let mut opts = ScanOptions::default();
+            opts.one_file_system = one_file_system;
+            if let Some(t) = threads {
+                opts.threads = t.max(1);
+            }
+            opts.exclude_paths = exclude;
+            opts.skip_virtual_fs = !no_skip_virtual;
+            opts.skip_private = !include_private;
+
+            let mut raw = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("failed reading dirty events from stdin: {e}"))?;
+
+            let mut events = Vec::new();
+            for rec in raw.split(|&b| b == 0) {
+                if rec.len() < 2 {
+                    continue;
+                }
+                let rescan_subtree = rec[0] == b'R';
+                let path = PathBuf::from(OsStr::from_bytes(&rec[1..]));
+                events.push(DirtyEvent {
+                    path,
+                    rescan_subtree,
+                });
+            }
+
+            let stats = apply_delta_update(&index_path, &events, &opts, cursor)
+                .map_err(|e| format!("apply-events failed: {e}"))?;
+            println!(
+                "{} {} {} {} {} {} {} {} {}",
+                stats.dirty_dirs_processed,
+                stats.subtrees_rescanned,
+                stats.entries_added,
+                stats.entries_removed,
+                stats.entries_modified,
+                stats.delta_bytes,
+                stats.root_alloc,
+                if stats.compacted { 1 } else { 0 },
+                stats.duration_ms
+            );
+        }
+
         Commands::Watch {
             root,
             interval,
@@ -1126,6 +1223,156 @@ fn run() -> Result<(), String> {
             }
         }
 
+        Commands::Ls {
+            path,
+            sort,
+            desc,
+            dirs_first,
+            offset,
+            limit,
+            json,
+        } => {
+            let index_path = resolve_index_for_query(explicit_index.as_deref(), path.as_deref(), false)?;
+            let t0 = Instant::now();
+            let idx = MmapIndex::open(&index_path)
+                .map_err(|e| format!("open {}: {e}", index_path.display()))?;
+            let r = resolve_target(&idx, path.as_deref())?;
+            let v = idx.node_view(r);
+            if !v.is_dir() {
+                return Err(format!(
+                    "path is not a directory: {}",
+                    idx.full_path(r).display()
+                ));
+            }
+            let meta_mmap = idx.open_meta().ok().flatten();
+            struct Row {
+                name: Vec<u8>,
+                flags: u8,
+                alloc: u64,
+                size: u64,
+                subtree_files: u32,
+                subtree_dirs: u32,
+                mtime: i64,
+            }
+            let meta_of = |cr: NodeRef| -> i64 {
+                match cr {
+                    NodeRef::Base(cid) => meta_mmap
+                        .as_ref()
+                        .map(|mm| idx.meta_slice(mm)[cid as usize].mtime_sec)
+                        .unwrap_or(0),
+                    NodeRef::Overlay(oid) => {
+                        idx.overlay().unwrap().overlay_nodes[oid as usize].mtime_sec
+                    }
+                }
+            };
+            let mut rows: Vec<Row> = idx
+                .children_of(r)
+                .into_iter()
+                .filter(|cr| !matches!(cr, NodeRef::Base(cid) if idx.is_base_tombstoned(*cid)))
+                .map(|cr| {
+                    let cv = idx.node_view(cr);
+                    Row {
+                        name: idx.name_bytes(cr).to_vec(),
+                        flags: cv.flags,
+                        alloc: cv.alloc,
+                        size: cv.size,
+                        subtree_files: cv.subtree_files,
+                        subtree_dirs: cv.subtree_dirs,
+                        mtime: meta_of(cr),
+                    }
+                })
+                .collect();
+            let total = rows.len();
+            let kind_rank = |flags: u8| -> u8 {
+                let nv_flags = flags;
+                if nv_flags & dq::format::FLAG_KIND_MASK == dq::format::KIND_DIR {
+                    0
+                } else if nv_flags & dq::format::FLAG_KIND_MASK == dq::format::KIND_FILE {
+                    1
+                } else if nv_flags & dq::format::FLAG_KIND_MASK == dq::format::KIND_SYMLINK {
+                    2
+                } else {
+                    3
+                }
+            };
+            let name_key = |n: &[u8]| -> Vec<u8> {
+                n.iter().map(|b| b.to_ascii_lowercase()).collect()
+            };
+            rows.sort_by(|a, b| {
+                let primary = match sort.as_str() {
+                    "size" => a.size.cmp(&b.size).then_with(|| name_key(&a.name).cmp(&name_key(&b.name))),
+                    "mtime" => a.mtime.cmp(&b.mtime).then_with(|| name_key(&a.name).cmp(&name_key(&b.name))),
+                    "type" => kind_rank(a.flags).cmp(&kind_rank(b.flags)).then_with(|| name_key(&a.name).cmp(&name_key(&b.name))),
+                    _ => name_key(&a.name).cmp(&name_key(&b.name)),
+                };
+                let ordered = if desc { primary.reverse() } else { primary };
+                if dirs_first && sort.as_str() != "type" {
+                    let ad = kind_rank(a.flags) == 0;
+                    let bd = kind_rank(b.flags) == 0;
+                    bd.cmp(&ad).then(ordered)
+                } else {
+                    ordered
+                }
+            });
+            let page: Vec<&Row> = rows.iter().skip(offset).take(limit).collect();
+            let elapsed_us = t0.elapsed().as_micros();
+            let full = idx.full_path(r).display().to_string();
+            if json {
+                let mut out = String::with_capacity(page.len() * 96 + 256);
+                out.push_str(&format!(
+                    "{{\"path\":{},\"total\":{},\"offset\":{},\"query_us\":{},\"entries\":[",
+                    json_escape(&full),
+                    total,
+                    offset,
+                    elapsed_us
+                ));
+                for (i, row) in page.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let kind_str = if row.flags & dq::format::FLAG_KIND_MASK == dq::format::KIND_DIR {
+                        "directory"
+                    } else if row.flags & dq::format::FLAG_KIND_MASK == dq::format::KIND_FILE {
+                        "file"
+                    } else if row.flags & dq::format::FLAG_KIND_MASK == dq::format::KIND_SYMLINK {
+                        "symlink"
+                    } else {
+                        "other"
+                    };
+                    out.push_str(&format!(
+                        "{{\"name\":{},\"type\":{},\"alloc_bytes\":{},\"apparent_bytes\":{},\"subtree_files\":{},\"subtree_dirs\":{},\"mtime_unix\":{}}}",
+                        json_escape(&String::from_utf8_lossy(&row.name)),
+                        json_escape(kind_str),
+                        row.alloc,
+                        row.size,
+                        row.subtree_files,
+                        row.subtree_dirs,
+                        row.mtime
+                    ));
+                }
+                out.push_str("]}");
+                println!("{out}");
+            } else {
+                println!("{full} — {total} entries (showing {})", page.len());
+                for row in &page {
+                    let kind_ch = if row.flags & dq::format::FLAG_KIND_MASK == dq::format::KIND_DIR {
+                        'd'
+                    } else if row.flags & dq::format::FLAG_KIND_MASK == dq::format::KIND_SYMLINK {
+                        'l'
+                    } else {
+                        '-'
+                    };
+                    println!(
+                        "{} {:>10}  {}",
+                        kind_ch,
+                        format_bytes(row.alloc),
+                        String::from_utf8_lossy(&row.name)
+                    );
+                }
+                eprintln!("(query served from mmap in {elapsed_us} µs)");
+            }
+        }
+
         Commands::Find {
             pattern,
             path,
@@ -1200,10 +1447,13 @@ fn run() -> Result<(), String> {
                     if i > 0 {
                         print!(",");
                     }
+                    let v = idx.node_view(h.node);
                     print!(
-                        "{{\"path\":{},\"score\":{}}}",
+                        "{{\"path\":{},\"score\":{},\"is_dir\":{},\"alloc_bytes\":{}}}",
                         json_escape(&full),
-                        h.score
+                        h.score,
+                        v.is_dir(),
+                        v.alloc
                     );
                 }
                 println!("]}}");

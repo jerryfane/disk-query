@@ -801,7 +801,7 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
                 #[cfg(target_os = "linux")]
                 linux::set_worker_qos();
 
-                let mut slab = WorkerSlab::with_capacity(65_536, 1024 * 1024);
+                let mut slab = WorkerSlab::with_capacity(1_024, 16 * 1024);
                 let mut scratch = vec![0u8; 128 * 1024];
                 #[cfg(target_os = "linux")]
                 let mut linux_state = linux::LinuxWorkerState::new();

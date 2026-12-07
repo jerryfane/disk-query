@@ -35,6 +35,19 @@ Or build locally:
 cargo build --release   # binary at ./target/release/dq
 ```
 
+### Cross-machine deployment note (macOS 27.0 beta)
+
+macOS 27.0 intermittently SIGKILLs linker-signed Rust binaries — even trivial
+ones, before `main` runs. When deploying to those hosts, strip and re-sign
+adhoc on the target machine:
+
+```bash
+xcrun strip dq && codesign -s - --force dq
+```
+
+macOS 27.2+ is unaffected.
+
+
 ## Usage
 
 ```bash
