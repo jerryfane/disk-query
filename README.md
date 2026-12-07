@@ -25,11 +25,21 @@ Fast full-disk & Git file tree indexer with instant queries, fuzzy search, conte
 
 ## Install
 
+### Quick install (macOS & Linux — no Rust required)
+
 ```bash
-cargo install --path .
+curl -fsSL https://raw.githubusercontent.com/revofusion/disk-query/main/install.sh | sh
 ```
 
-Or build locally:
+Installs a prebuilt `dq` binary to `~/.local/bin/dq` (override with `DQ_INSTALL_DIR=/usr/local/bin` or pin a release with `DQ_VERSION=v0.1.0`).
+
+### With Cargo
+
+```bash
+cargo install --git https://github.com/revofusion/disk-query
+```
+
+Or build locally from a clone:
 
 ```bash
 cargo build --release   # binary at ./target/release/dq
