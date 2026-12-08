@@ -57,6 +57,9 @@ pub struct ScanOptions {
     pub ignore_rules: Option<Arc<GitIgnoreRules>>,
     /// Optional live progress counters for terminal spinner/progress bar display.
     pub progress: Option<Arc<ScanProgress>>,
+    /// Run worker threads at low background priority (macOS `QOS_CLASS_BACKGROUND` on E-cores /
+    /// Linux `nice +15`) and enable root-rescan rate limiting for background watchers.
+    pub background: bool,
 }
 
 impl Default for ScanOptions {
@@ -78,8 +81,18 @@ impl Default for ScanOptions {
             skip_private: true,
             ignore_rules: load_default_sq_ignore(),
             progress: None,
+            background: false,
         }
     }
+}
+
+/// Demote the calling thread to low background priority (macOS `QOS_CLASS_BACKGROUND` on
+/// Efficiency cores / Linux `nice +15`) so background watchers never compete with foreground work.
+pub fn set_current_thread_background() {
+    #[cfg(target_os = "macos")]
+    macos::set_worker_qos(true);
+    #[cfg(target_os = "linux")]
+    linux::set_worker_qos(true);
 }
 
 /// Automatically load `~/.config/dq/ignore` (`.gitignore` syntax) if present.
@@ -910,9 +923,9 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
 
             handles.push(scope.spawn(move || {
                 #[cfg(target_os = "macos")]
-                macos::set_worker_qos();
+                macos::set_worker_qos(opts.background);
                 #[cfg(target_os = "linux")]
-                linux::set_worker_qos();
+                linux::set_worker_qos(opts.background);
 
                 let mut slab = WorkerSlab::with_capacity(1_024, 16 * 1024);
                 let mut scratch = vec![0u8; 128 * 1024];

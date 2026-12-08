@@ -22,7 +22,13 @@ impl Drop for OwnedFd {
     }
 }
 
-pub fn set_worker_qos() {}
+pub fn set_worker_qos(background: bool) {
+    if background {
+        unsafe {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 15);
+        }
+    }
+}
 
 /// OpenZFS Linux `statfs.f_type` magic (`ZFS_SUPER_MAGIC`).
 /// On OpenZFS, a directory's `st_size` equals its exact entry count + 2 (`.` and `..`),

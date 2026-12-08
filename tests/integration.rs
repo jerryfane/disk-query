@@ -606,4 +606,24 @@ fn private_and_macos_tcc_filtering_in_delta_and_paths() {
         ));
     }
     let _ = is_private_or_tcc_under_root(Path::new("/tmp"), Path::new("/tmp/.ssh/id_rsa"));
+
+    // Background mode rate-limits full-root rescans within cooldown (< 1h) to a fast single-dir diff
+    let mut bg_opts = opts.clone();
+    bg_opts.background = true;
+    fs::write(root.join("top_added.txt"), b"top").unwrap();
+    let bg_stats = apply_delta_update(
+        &idx_path,
+        &[DirtyEvent {
+            path: root.clone(),
+            rescan_subtree: true,
+        }],
+        &bg_opts,
+        3,
+    )
+    .unwrap();
+    assert!(!bg_stats.compacted, "background root rescan should be rate-limited within 1h");
+    assert_eq!(bg_stats.subtrees_rescanned, 0);
+    assert_eq!(bg_stats.dirty_dirs_processed, 1);
+    let idx_bg = MmapIndex::open(&idx_path).unwrap();
+    assert!(idx_bg.lookup_path(&root.join("top_added.txt")).is_some());
 }

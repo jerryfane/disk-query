@@ -140,9 +140,8 @@ pub fn build_and_write_index(
     }
 
     // 4b. Parallel per-directory descending sort across disjoint CSR slices (zero locks!).
-    let sort_threads = std::thread::available_parallelism()
-        .map(|t| t.get().clamp(2, 8))
-        .unwrap_or(6);
+    // Respects the scan's concurrency budget (`scan.slabs.len()`) so background scans stay quiet.
+    let sort_threads = scan.slabs.len().clamp(1, 8);
     if n >= 16_384 && sort_threads > 1 {
         let chunk_nodes = (n + sort_threads - 1) / sort_threads;
         std::thread::scope(|scope| {
@@ -193,37 +192,80 @@ pub fn build_and_write_index(
         }
     }
 
-    // 5. Emit final BFS-packed 32-byte NodeRecords + 16-byte DirRecords + NUL-delimited names + cold MetaRecords.
-    // Uses Vec::with_capacity + push() to avoid redundant 100MB-1.4GB zero-initialization memset!
+    // 5. Emit final BFS-packed 32-byte NodeRecords + 16-byte DirRecords while streaming
+    //    `.meta`, `.fmask`, and `names` straight to disk (saves ~1.3 GB+ RAM on 24M+ nodes!).
     let reachable_n = bfs_order.len();
-    let total_name_bytes: usize = scan.slabs.iter().map(|s| s.names.len()).sum::<usize>() + reachable_n;
+    drop(bfs_order);
     let est_dirs = sub_dirs[0] as usize + 1;
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let meta_path = meta_path_for(out_path);
+    let fmask_path = fmask_path_for(out_path);
+    let pid = std::process::id();
+    let tmp_main = out_path.with_extension(format!("dqi.tmp.{pid}"));
+    let tmp_meta = meta_path.with_extension(format!("meta.tmp.{pid}"));
+    let tmp_fmask = fmask_path.with_extension(format!("fmask.tmp.{pid}"));
+    let tmp_names = out_path.with_extension(format!("names.tmp.{pid}"));
+
+    struct StreamTmpGuard {
+        paths: [PathBuf; 4],
+        armed: bool,
+    }
+    impl Drop for StreamTmpGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                for p in &self.paths {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+    let mut tmp_guard = StreamTmpGuard {
+        paths: [
+            tmp_main.clone(),
+            tmp_meta.clone(),
+            tmp_fmask.clone(),
+            tmp_names.clone(),
+        ],
+        armed: true,
+    };
 
     let mut final_nodes: Vec<NodeRecord> = Vec::with_capacity(reachable_n);
     let mut final_dirs: Vec<DirRecord> = Vec::with_capacity(est_dirs);
-    let mut final_meta: Vec<MetaRecord> = Vec::with_capacity(reachable_n);
-    let mut final_names: Vec<u8> = Vec::with_capacity(total_name_bytes);
-
     // Only non-empty directories need BFS expansion (skips ~90% leaf files, cutting queue memory ~10x).
     let mut emit_queue: Vec<(u32, u32)> = Vec::with_capacity(est_dirs);
+
+    let mut meta_writer = BufWriter::with_capacity(256 * 1024, File::create(&tmp_meta)?);
+    let mut fmask_writer = BufWriter::with_capacity(256 * 1024, File::create(&tmp_fmask)?);
+    let mut names_writer = BufWriter::with_capacity(256 * 1024, File::create(&tmp_names)?);
+    let mut names_len: u64 = 0;
 
     let push_node = |temp_id: usize,
                      final_parent: u32,
                      final_nodes: &mut Vec<NodeRecord>,
                      final_dirs: &mut Vec<DirRecord>,
-                     final_meta: &mut Vec<MetaRecord>,
-                     final_names: &mut Vec<u8>|
-     -> u32 {
+                     meta_writer: &mut BufWriter<File>,
+                     fmask_writer: &mut BufWriter<File>,
+                     names_writer: &mut BufWriter<File>,
+                     names_len: &mut u64|
+     -> io::Result<u32> {
         let w = owner_worker[temp_id] as usize;
         let l = owner_local[temp_id] as usize;
         let slab = &scan.slabs[w];
         let rn = &slab.nodes[l];
 
-        let name_off = final_names.len() as u64;
+        let name_off = *names_len;
         let src_start = rn.name_offset as usize;
         let src_end = src_start + rn.name_len as usize;
-        final_names.extend_from_slice(&slab.names[src_start..src_end]);
-        final_names.push(0);
+        let name_bytes = &slab.names[src_start..src_end];
+        names_writer.write_all(name_bytes)?;
+        names_writer.write_all(&[0u8])?;
+        *names_len += (name_bytes.len() + 1) as u64;
 
         let kind = rn.flags & FLAG_KIND_MASK;
         let dir_idx = if kind == KIND_DIR {
@@ -247,12 +289,24 @@ pub fn build_and_write_index(
             alloc: if kind == KIND_DIR { sub_alloc[temp_id] } else { rn.self_alloc },
             size: if kind == KIND_DIR { sub_size[temp_id] } else { rn.self_size },
         });
-        final_meta.push(MetaRecord {
+
+        let mr = MetaRecord {
             mtime_sec: rn.mtime_sec,
             inode: rn.inode,
             dev: rn.dev,
-        });
-        fid
+        };
+        let mr_bytes = unsafe {
+            slice::from_raw_parts(
+                &mr as *const MetaRecord as *const u8,
+                std::mem::size_of::<MetaRecord>(),
+            )
+        };
+        meta_writer.write_all(mr_bytes)?;
+
+        let mask = char_mask_v2(name_bytes, kind == KIND_FILE);
+        fmask_writer.write_all(&mask.to_ne_bytes())?;
+
+        Ok(fid)
     };
 
     let root_fid = push_node(
@@ -260,9 +314,11 @@ pub fn build_and_write_index(
         NO_NODE,
         &mut final_nodes,
         &mut final_dirs,
-        &mut final_meta,
-        &mut final_names,
-    );
+        &mut meta_writer,
+        &mut fmask_writer,
+        &mut names_writer,
+        &mut names_len,
+    )?;
     emit_queue.push((0, root_fid));
     let mut eq_head = 0usize;
 
@@ -285,15 +341,35 @@ pub fn build_and_write_index(
                     u_final,
                     &mut final_nodes,
                     &mut final_dirs,
-                    &mut final_meta,
-                    &mut final_names,
-                );
+                    &mut meta_writer,
+                    &mut fmask_writer,
+                    &mut names_writer,
+                    &mut names_len,
+                )?;
                 if csr_start[c_temp as usize + 1] > csr_start[c_temp as usize] {
                     emit_queue.push((c_temp, c_final));
                 }
             }
         }
     }
+
+    meta_writer.flush()?;
+    drop(meta_writer);
+    fmask_writer.flush()?;
+    drop(fmask_writer);
+    names_writer.flush()?;
+    drop(names_writer);
+
+    // Free temporary build arrays (~1 GB on 24M nodes) before assembling main `.dqi`.
+    drop(emit_queue);
+    drop(owner_worker);
+    drop(owner_local);
+    drop(csr_start);
+    drop(csr_children);
+    drop(sub_alloc);
+    drop(sub_size);
+    drop(sub_files);
+    drop(sub_dirs);
 
     let root_bytes = scan.root_path.as_os_str().as_bytes();
     let mut header_flags = HEADER_FLAG_NUL_DELIM_NAMES | HEADER_FLAG_FMASK_V2;
@@ -307,18 +383,80 @@ pub fn build_and_write_index(
         header_flags |= HEADER_FLAG_ONE_FS;
     }
 
-    let (index_bytes, meta_bytes) = write_raw_index_v2(
-        out_path,
-        root_bytes,
-        &final_nodes,
-        &final_dirs,
-        &final_meta,
-        &final_names,
-        header_flags,
+    let root_path_offset = std::mem::size_of::<FileHeader>() as u64;
+    let nodes_offset = align_up_64(root_path_offset + root_bytes.len() as u64);
+    let nodes_bytes_len = (final_nodes.len() * std::mem::size_of::<NodeRecord>()) as u64;
+    let dirs_offset = align_up_64(nodes_offset + nodes_bytes_len);
+    let dirs_bytes_len = (final_dirs.len() * std::mem::size_of::<DirRecord>()) as u64;
+    let names_offset = align_up_64(dirs_offset + dirs_bytes_len);
+    let index_bytes = names_offset + names_len;
+    let meta_bytes = (final_nodes.len() * std::mem::size_of::<MetaRecord>()) as u64;
+
+    let built_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let header = FileHeader {
+        magic: MAGIC,
+        version: VERSION,
+        flags: header_flags,
+        node_count: final_nodes.len() as u64,
+        dir_count: final_dirs.len() as u64,
+        root_path_offset,
+        root_path_len: root_bytes.len() as u64,
+        nodes_offset,
+        dirs_offset,
+        names_offset,
+        names_len,
+        built_at_unix,
         last_event_id,
-        scan.root_meta.dev,
-        scan.duration_ms,
-    )?;
+        root_dev: scan.root_meta.dev,
+        scan_duration_ms: scan.duration_ms,
+        _reserved: [0; 2],
+    };
+
+    {
+        let mut f = File::create(&tmp_main)?;
+        let mut preamble = Vec::with_capacity(nodes_offset as usize);
+        let header_bytes = unsafe {
+            slice::from_raw_parts(
+                &header as *const FileHeader as *const u8,
+                std::mem::size_of::<FileHeader>(),
+            )
+        };
+        preamble.extend_from_slice(header_bytes);
+        preamble.extend_from_slice(root_bytes);
+        preamble.resize(nodes_offset as usize, 0);
+        f.write_all(&preamble)?;
+
+        let nodes_bytes = unsafe {
+            slice::from_raw_parts(
+                final_nodes.as_ptr() as *const u8,
+                final_nodes.len() * std::mem::size_of::<NodeRecord>(),
+            )
+        };
+        f.write_all(nodes_bytes)?;
+        write_pad(&mut f, dirs_offset - (nodes_offset + nodes_bytes_len))?;
+
+        let dirs_bytes = unsafe {
+            slice::from_raw_parts(
+                final_dirs.as_ptr() as *const u8,
+                final_dirs.len() * std::mem::size_of::<DirRecord>(),
+            )
+        };
+        f.write_all(dirs_bytes)?;
+        write_pad(&mut f, names_offset - (dirs_offset + dirs_bytes_len))?;
+
+        let mut names_reader = File::open(&tmp_names)?;
+        io::copy(&mut names_reader, &mut f)?;
+    }
+
+    let _ = std::fs::remove_file(&tmp_names);
+    std::fs::rename(&tmp_meta, &meta_path)?;
+    std::fs::rename(&tmp_fmask, &fmask_path)?;
+    std::fs::rename(&tmp_main, out_path)?;
+    tmp_guard.armed = false;
 
     // Clear any stale delta sidecar belonging to an older base index.
     let _ = std::fs::remove_file(delta_path_for(out_path));

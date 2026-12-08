@@ -35,6 +35,7 @@ const VDIR: u32 = 2;
 const VLNK: u32 = 5;
 
 const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+const QOS_CLASS_BACKGROUND: u32 = 0x09;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -195,9 +196,16 @@ impl Drop for OwnedFd {
 }
 
 /// Pin worker thread to Apple Silicon Performance cores.
-pub fn set_worker_qos() {
+/// Set macOS thread QoS: interactive scans run on P-cores (`QOS_CLASS_USER_INTERACTIVE`),
+/// while background `dq watch` workers run strictly on Efficiency cores (`QOS_CLASS_BACKGROUND`).
+pub fn set_worker_qos(background: bool) {
+    let qos = if background {
+        QOS_CLASS_BACKGROUND
+    } else {
+        QOS_CLASS_USER_INTERACTIVE
+    };
     unsafe {
-        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        let _ = pthread_set_qos_class_self_np(qos, 0);
     }
 }
 

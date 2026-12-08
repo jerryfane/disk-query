@@ -19,7 +19,7 @@ use dq::format::{format_bytes, parse_size, prev_path_for};
 use dq::fuzzy::fuzzy_search;
 use dq::git::{git_status, scan_git_tree};
 use dq::index::MmapIndex;
-use dq::scanner::{scan_tree, ScanOptions, ScanProgress};
+use dq::scanner::{scan_tree, set_current_thread_background, ScanOptions, ScanProgress};
 use dq::service::{
     ensure_watcher_for_index, install_service, service_status, uninstall_service,
     uninstall_watcher_for_root,
@@ -54,7 +54,7 @@ enum ServiceAction {
         /// Root directory to keep live (defaults to home directory)
         root: Option<PathBuf>,
         /// Flush interval in seconds
-        #[arg(long, default_value_t = 30)]
+        #[arg(long, default_value_t = 60)]
         interval: u64,
         /// Optional Linux ZFS dataset name for zfs diff updates
         #[arg(long)]
@@ -106,6 +106,9 @@ enum Commands {
         /// Do not skip virtual/auxiliary filesystems (/proc, /sys, /dev, /System/Volumes)
         #[arg(long)]
         no_skip_virtual: bool,
+        /// Run worker threads at low background QoS (used by background watcher subprocesses)
+        #[arg(long, hide = true)]
+        background: bool,
     },
 
     /// Fast one-shot incremental delta update (macOS FSEvents journal or Linux ZFS diff)
@@ -143,6 +146,8 @@ enum Commands {
         include_private: bool,
         #[arg(long)]
         no_skip_virtual: bool,
+        #[arg(long)]
+        background: bool,
     },
 
     /// Background incremental daemon that flushes tiny .delta overlays every --interval seconds
@@ -750,9 +755,14 @@ fn run() -> Result<(), String> {
             standalone,
             no_watch,
             no_skip_virtual,
+            background,
         } => {
+            if background {
+                set_current_thread_background();
+            }
             let mut opts = ScanOptions::default();
             opts.one_file_system = one_file_system;
+            opts.background = background;
             if let Some(t) = threads {
                 opts.threads = t.max(1);
             }
@@ -939,7 +949,7 @@ fn run() -> Result<(), String> {
                 );
             }
             if auto_watch {
-                match ensure_watcher_for_index(&scan.root_path, &index_path, 30) {
+                match ensure_watcher_for_index(&scan.root_path, &index_path, 60) {
                     Ok(msg) => println!("  Watcher:  {msg}"),
                     Err(e) => eprintln!("  Watcher:  not started ({e})"),
                 }
@@ -999,15 +1009,23 @@ fn run() -> Result<(), String> {
             exclude,
             include_private,
             no_skip_virtual,
+            background,
         } => {
             use std::ffi::OsStr;
             use std::io::Read;
 
+            if background {
+                set_current_thread_background();
+            }
+
             let index_path = resolve_index_for_query(explicit_index.as_deref(), None, false)?;
             let mut opts = ScanOptions::default();
             opts.one_file_system = one_file_system;
+            opts.background = background;
             if let Some(t) = threads {
                 opts.threads = t.max(1);
+            } else if background {
+                opts.threads = 2;
             }
             opts.exclude_paths = exclude;
             opts.skip_virtual_fs = !no_skip_virtual;
@@ -1054,11 +1072,13 @@ fn run() -> Result<(), String> {
             threads,
             zfs_dataset,
         } => {
+            set_current_thread_background();
             let mut opts = ScanOptions::default();
             opts.one_file_system = one_file_system;
-            if let Some(t) = threads {
-                opts.threads = t.max(1);
-            }
+            opts.background = true;
+            // Background watcher defaults to 2 Efficiency-core / low-priority threads so it
+            // never saturates P-cores during FSEvents rescans or subtree grafts.
+            opts.threads = threads.map(|t| t.max(1)).unwrap_or(2);
             let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
             let index_path = match explicit_index {
                 Some(p) => p,

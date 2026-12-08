@@ -23,6 +23,10 @@ use crate::scanner::{
     scan_tree, unpack_ref, ScanOptions, ROOT_REF,
 };
 
+/// Minimum seconds between automatic full-root rescans triggered by FSEvents `USER_DROPPED` /
+/// `MUST_SCAN_SUBDIRS` in background `dq watch` mode, preventing back-to-back CPU/RAM bursts.
+const WATCH_ROOT_RESCAN_COOLDOWN_SECS: i64 = 3600;
+
 #[derive(Debug, Clone)]
 pub struct DirtyEvent {
     pub path: PathBuf,
@@ -143,14 +147,18 @@ pub fn apply_delta_update_with_mode(
         .map(|(p, _)| p.clone())
         .collect();
     let mut prefetched: FxHashMap<PathBuf, Vec<crate::scanner::DirEntryMeta>> =
-        if single_dirs.len() >= 8 {
+        if single_dirs.len() >= 8 && opts.threads > 1 {
             let n_threads = opts.threads.clamp(2, 6).min(single_dirs.len());
             let chunk = (single_dirs.len() + n_threads - 1) / n_threads;
+            let background = opts.background;
             let parts: Vec<Vec<(PathBuf, Vec<crate::scanner::DirEntryMeta>)>> =
                 std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(n_threads);
                     for slice in single_dirs.chunks(chunk) {
                         handles.push(scope.spawn(move || {
+                            if background {
+                                crate::scanner::set_current_thread_background();
+                            }
                             let mut scratch = vec![0u8; 128 * 1024];
                             let mut out = Vec::with_capacity(slice.len());
                             for p in slice {
@@ -218,23 +226,32 @@ pub fn apply_delta_update_with_mode(
 
         if rescan_subtree {
             if dir_ref == NodeRef::Base(0) {
-                // Full root rescan requested (e.g. kernel dropped events across entire root)
-                drop(meta_mmap);
-                drop(idx);
-                if isolate_heavy && run_scan_subprocess(index_path, &root_path, opts).is_ok() {
-                    if let Ok(fresh) = MmapIndex::open_without_fmask(index_path) {
-                        stats.root_alloc = fresh.node_view(NodeRef::Base(0)).alloc;
-                    }
+                let since_last_full = unix_now().saturating_sub(idx.header().built_at_unix);
+                if opts.background && since_last_full < WATCH_ROOT_RESCAN_COOLDOWN_SECS {
+                    // Rate-limit automatic full root rescans in background watch mode to at most
+                    // once per hour; fall through to a fast single-dir diff of root instead.
+                    rescan_subtree = false;
                 } else {
-                    let scan = scan_tree(&root_path, opts)?;
-                    let summary = build_and_write_index(&scan, index_path, new_event_id)?;
-                    stats.root_alloc = summary.total_alloc;
+                    // Full root rescan requested (e.g. kernel dropped events across entire root)
+                    drop(meta_mmap);
+                    drop(idx);
+                    if isolate_heavy && run_scan_subprocess(index_path, &root_path, opts).is_ok() {
+                        if let Ok(fresh) = MmapIndex::open_without_fmask(index_path) {
+                            stats.root_alloc = fresh.node_view(NodeRef::Base(0)).alloc;
+                        }
+                    } else {
+                        let scan = scan_tree(&root_path, opts)?;
+                        let summary = build_and_write_index(&scan, index_path, new_event_id)?;
+                        stats.root_alloc = summary.total_alloc;
+                    }
+                    stats.subtrees_rescanned += 1;
+                    stats.compacted = true;
+                    stats.duration_ms = start.elapsed().as_millis() as u64;
+                    return Ok(stats);
                 }
-                stats.subtrees_rescanned += 1;
-                stats.compacted = true;
-                stats.duration_ms = start.elapsed().as_millis() as u64;
-                return Ok(stats);
             }
+        }
+        if rescan_subtree {
             // Replace subtree under its parent using minimal DirPatch
             let parent_ref = live_parent_of(&idx, &delta, dir_ref);
             let Some(parent_ref) = parent_ref else { continue };
@@ -565,6 +582,9 @@ pub(crate) fn run_delta_subprocess(
     if !opts.skip_virtual_fs {
         cmd.arg("--no-skip-virtual");
     }
+    if opts.background {
+        cmd.arg("--background");
+    }
     for ex in &opts.exclude_paths {
         cmd.arg("--exclude").arg(ex);
     }
@@ -645,6 +665,9 @@ pub(crate) fn run_scan_subprocess(
     }
     if !opts.skip_virtual_fs {
         cmd.arg("--no-skip-virtual");
+    }
+    if opts.background {
+        cmd.arg("--background");
     }
     for ex in &opts.exclude_paths {
         cmd.arg("--exclude").arg(ex);
@@ -1249,7 +1272,7 @@ fn graft_overlay_subtree(
     opts: &ScanOptions,
 ) -> io::Result<(NodeRef, u64, u64, u32, u32, usize)> {
     let mut subtree_opts = opts.clone();
-    subtree_opts.threads = opts.threads.clamp(1, 4);
+    subtree_opts.threads = opts.threads.clamp(1, if opts.background { 2 } else { 4 });
     let scan = scan_tree(dir_path, &subtree_opts)?;
     let n = scan.total_nodes;
     if n == 0 {
