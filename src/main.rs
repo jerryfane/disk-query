@@ -105,9 +105,12 @@ enum SyncAction {
         /// Include `.DS_Store` files (ignored by default)
         #[arg(long)]
         include_ds_store: bool,
-        /// Zstd compression level (1-19, default 3)
-        #[arg(long, default_value_t = 3)]
+        /// Zstd compression level (1-19, default 1 for max throughput)
+        #[arg(long, default_value_t = 1)]
         zstd_level: i32,
+        /// Parallel SSH Zstd transfer streams for bulk sync (default 4)
+        #[arg(long, default_value_t = 4)]
+        streams: usize,
         /// Worker threads
         #[arg(short = 'j', long)]
         threads: Option<usize>,
@@ -130,9 +133,12 @@ enum SyncAction {
         /// Include `.DS_Store` files
         #[arg(long)]
         include_ds_store: bool,
-        /// Zstd compression level (1-19, default 3)
-        #[arg(long, default_value_t = 3)]
+        /// Zstd compression level (1-19, default 1 for max throughput)
+        #[arg(long, default_value_t = 1)]
         zstd_level: i32,
+        /// Parallel SSH Zstd transfer streams for bulk sync (default 4)
+        #[arg(long, default_value_t = 4)]
+        streams: usize,
         /// Worker threads
         #[arg(short = 'j', long)]
         threads: Option<usize>,
@@ -552,6 +558,23 @@ enum Commands {
     #[command(name = "_sync-agent", hide = true)]
     SyncAgent {
         /// Root directory to serve
+        root: PathBuf,
+    },
+
+    /// Internal parallel Zstd stream receiver invoked over SSH by `dq sync`
+    #[command(name = "_sync-stream-put", hide = true)]
+    SyncStreamPut {
+        /// Root directory to unpack into
+        root: PathBuf,
+    },
+
+    /// Internal parallel Zstd stream sender invoked over SSH by `dq sync`
+    #[command(name = "_sync-stream-get", hide = true)]
+    SyncStreamGet {
+        /// Zstd compression level
+        #[arg(long, default_value_t = 1)]
+        zstd_level: i32,
+        /// Root directory to read from
         root: PathBuf,
     },
 
@@ -2218,6 +2241,16 @@ fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| format!("_sync-agent failed: {e}"))?;
         }
 
+        Commands::SyncStreamPut { root } => {
+            dq::sync::run_stream_put_agent(&root)
+                .map_err(|e| format!("_sync-stream-put failed: {e}"))?;
+        }
+
+        Commands::SyncStreamGet { zstd_level, root } => {
+            dq::sync::run_stream_get_agent(&root, zstd_level)
+                .map_err(|e| format!("_sync-stream-get failed: {e}"))?;
+        }
+
         Commands::Sync { action } => match action {
             SyncAction::Add {
                 name,
@@ -2290,6 +2323,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 ignore,
                 include_ds_store,
                 zstd_level,
+                streams,
                 threads,
                 json,
             } => {
@@ -2343,6 +2377,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     ignore_patterns: extra_ignore,
                     include_ds_store: eff_ds,
                     zstd_level: eff_zstd,
+                    streams: streams.clamp(1, 16),
                     verbose: !json,
                     ..Default::default()
                 };
@@ -2395,6 +2430,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 ignore,
                 include_ds_store,
                 zstd_level,
+                streams,
                 threads,
             } => {
                 let (local_root, remote_spec, extra_ignore, eff_zstd, eff_del, eff_ds) =
@@ -2435,6 +2471,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     ignore_patterns: extra_ignore,
                     include_ds_store: eff_ds,
                     zstd_level: eff_zstd,
+                    streams: streams.clamp(1, 16),
                     verbose: true,
                     ..Default::default()
                 };

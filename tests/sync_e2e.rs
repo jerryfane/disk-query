@@ -96,6 +96,7 @@ fn run_loopback_sync(
         ignore_patterns: vec!["*.ignored".into()],
         include_ds_store: false,
         zstd_level: 3,
+        streams: 1,
         threads: 4,
         verbose: false,
     };

@@ -42,6 +42,7 @@ pub struct SyncOptions {
     pub ignore_patterns: Vec<String>,
     pub include_ds_store: bool,
     pub zstd_level: i32,
+    pub streams: usize,
     pub threads: usize,
     pub verbose: bool,
 }
@@ -59,7 +60,8 @@ impl Default for SyncOptions {
             dry_run: false,
             ignore_patterns: Vec::new(),
             include_ds_store: false,
-            zstd_level: 3,
+            zstd_level: 1,
+            streams: 4,
             threads,
             verbose: false,
         }
@@ -1145,23 +1147,95 @@ fn run_merkle_and_transfer<R: Read, W: Write>(
         expect_ack(reader)?;
     }
 
-    // 8. Push small files (solid Zstd batches) & large files (FastCDC BLAKE3 delta)
-    let (push_small, push_large): (Vec<SyncEntry>, Vec<SyncEntry>) = remaining_push
-        .into_iter()
-        .partition(|f| f.size < SMALL_FILE_THRESHOLD);
+    let ssh_target = if opts.streams >= 2 && !opts.remote_spec.starts_with("loopback:") {
+        parse_remote_spec(&opts.remote_spec).ok()
+    } else {
+        None
+    };
 
-    push_small_batches(
-        local_root,
-        &push_small,
-        opts.zstd_level,
-        writer,
-        reader,
-        &mut stats,
-        &mut updated_hashes,
-    )?;
+    // 8. Push: FastCDC delta ONLY for large files that ALREADY exist on remote;
+    //    brand-new files (any size!) + small modified files go straight through
+    //    parallel multi-stream continuous Zstd streaming (zero double-read, zero Ack stalls!).
+    let (push_delta_large, push_direct): (Vec<SyncEntry>, Vec<SyncEntry>) =
+        remaining_push.into_iter().partition(|f| {
+            f.size >= SMALL_FILE_THRESHOLD
+                && remote_subset
+                    .get(&f.rel_path)
+                    .is_some_and(|re| re.kind == EntryKind::File && re.size >= SMALL_FILE_THRESHOLD)
+        });
+
+    let push_direct_bytes: u64 = push_direct.iter().map(|f| f.size).sum();
+    if let Some((ref host, ref rdir)) = ssh_target {
+        if !push_direct.is_empty()
+            && (push_direct.len() >= 64 || push_direct_bytes >= 1024 * 1024)
+        {
+            let (nf, nb, wtx, wrx) = crate::sync::stream::parallel_ssh_push(
+                local_root,
+                host,
+                rdir,
+                &push_direct,
+                opts.zstd_level,
+                opts.streams,
+                opts.verbose,
+                &mut updated_hashes,
+            )?;
+            stats.pushed_files += nf;
+            stats.logical_bytes += nb;
+            tx_bytes.fetch_add(wtx, Ordering::Relaxed);
+            rx_bytes.fetch_add(wrx, Ordering::Relaxed);
+        } else {
+            let (ps, pl): (Vec<SyncEntry>, Vec<SyncEntry>) = push_direct
+                .into_iter()
+                .partition(|f| f.size < SMALL_FILE_THRESHOLD);
+            push_small_batches(
+                local_root,
+                &ps,
+                opts.zstd_level,
+                writer,
+                reader,
+                &mut stats,
+                &mut updated_hashes,
+            )?;
+            push_large_deltas(
+                local_root,
+                &pl,
+                &remote_subset,
+                opts.zstd_level,
+                opts.threads,
+                writer,
+                reader,
+                &mut stats,
+                &mut updated_hashes,
+            )?;
+        }
+    } else {
+        let (ps, pl): (Vec<SyncEntry>, Vec<SyncEntry>) = push_direct
+            .into_iter()
+            .partition(|f| f.size < SMALL_FILE_THRESHOLD);
+        push_small_batches(
+            local_root,
+            &ps,
+            opts.zstd_level,
+            writer,
+            reader,
+            &mut stats,
+            &mut updated_hashes,
+        )?;
+        push_large_deltas(
+            local_root,
+            &pl,
+            &remote_subset,
+            opts.zstd_level,
+            opts.threads,
+            writer,
+            reader,
+            &mut stats,
+            &mut updated_hashes,
+        )?;
+    }
     push_large_deltas(
         local_root,
-        &push_large,
+        &push_delta_large,
         &remote_subset,
         opts.zstd_level,
         opts.threads,
@@ -1171,7 +1245,8 @@ fn run_merkle_and_transfer<R: Read, W: Write>(
         &mut updated_hashes,
     )?;
 
-    // 9. Pull small files (solid Zstd batches) & large files (FastCDC BLAKE3 delta)
+    // 9. Pull: FastCDC delta ONLY for large files that ALREADY exist locally;
+    //    brand-new files (any size!) + small modified files stream in parallel across N SSH Zstd workers!
     // First check pull_files for 0-byte local reflink dedup when receiver already has matching hash!
     let mut remaining_pull = Vec::with_capacity(pull_files.len());
     if !pull_files.is_empty() && !local_known_by_hash.is_empty() {
@@ -1226,21 +1301,85 @@ fn run_merkle_and_transfer<R: Read, W: Write>(
         remaining_pull = pull_files;
     }
 
-    let (pull_small, pull_large): (Vec<SyncEntry>, Vec<SyncEntry>) = remaining_pull
-        .into_iter()
-        .partition(|f| f.size < SMALL_FILE_THRESHOLD);
+    let (pull_delta_large, pull_direct): (Vec<SyncEntry>, Vec<SyncEntry>) =
+        remaining_pull.into_iter().partition(|f| {
+            f.size >= SMALL_FILE_THRESHOLD
+                && local_tree
+                    .entries
+                    .get(&f.rel_path)
+                    .is_some_and(|le| le.kind == EntryKind::File && le.size >= SMALL_FILE_THRESHOLD)
+        });
 
-    pull_small_batches(
-        local_root,
-        &pull_small,
-        opts.zstd_level,
-        writer,
-        reader,
-        &mut stats,
-    )?;
+    let pull_direct_bytes: u64 = pull_direct.iter().map(|f| f.size).sum();
+    if let Some((ref host, ref rdir)) = ssh_target {
+        if !pull_direct.is_empty()
+            && (pull_direct.len() >= 64 || pull_direct_bytes >= 1024 * 1024)
+        {
+            let (nf, nb, wtx, wrx) = crate::sync::stream::parallel_ssh_pull(
+                local_root,
+                host,
+                rdir,
+                &pull_direct,
+                opts.zstd_level,
+                opts.streams,
+                opts.verbose,
+                &mut updated_hashes,
+            )?;
+            stats.pulled_files += nf;
+            stats.logical_bytes += nb;
+            tx_bytes.fetch_add(wtx, Ordering::Relaxed);
+            rx_bytes.fetch_add(wrx, Ordering::Relaxed);
+        } else {
+            let (ps, pl): (Vec<SyncEntry>, Vec<SyncEntry>) = pull_direct
+                .into_iter()
+                .partition(|f| f.size < SMALL_FILE_THRESHOLD);
+            pull_small_batches(
+                local_root,
+                &ps,
+                opts.zstd_level,
+                writer,
+                reader,
+                &mut stats,
+            )?;
+            pull_large_deltas(
+                local_root,
+                &pl,
+                &local_tree,
+                opts.zstd_level,
+                opts.threads,
+                writer,
+                reader,
+                &mut stats,
+                &mut updated_hashes,
+            )?;
+        }
+    } else {
+        let (ps, pl): (Vec<SyncEntry>, Vec<SyncEntry>) = pull_direct
+            .into_iter()
+            .partition(|f| f.size < SMALL_FILE_THRESHOLD);
+        pull_small_batches(
+            local_root,
+            &ps,
+            opts.zstd_level,
+            writer,
+            reader,
+            &mut stats,
+        )?;
+        pull_large_deltas(
+            local_root,
+            &pl,
+            &local_tree,
+            opts.zstd_level,
+            opts.threads,
+            writer,
+            reader,
+            &mut stats,
+            &mut updated_hashes,
+        )?;
+    }
     pull_large_deltas(
         local_root,
-        &pull_large,
+        &pull_delta_large,
         &local_tree,
         opts.zstd_level,
         opts.threads,

@@ -14,6 +14,7 @@ pub mod config;
 pub mod engine;
 pub mod protocol;
 pub mod state;
+pub mod stream;
 pub mod tree;
 
 pub use config::{
@@ -25,3 +26,4 @@ pub use engine::{
     sync_session_pass, SyncOptions, SyncStats,
 };
 pub use state::{PairState, SyncDirection};
+pub use stream::{run_stream_get_agent, run_stream_put_agent};

@@ -34,7 +34,7 @@ fn default_true() -> bool {
 }
 
 fn default_zstd() -> i32 {
-    3
+    1
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
