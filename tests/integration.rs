@@ -528,3 +528,82 @@ fn unified_store_splice_subsume_disjoint_and_repo_isolation() {
     assert_eq!(idx_json3.matches("\"kind\":\"tree\"").count(), 1, "{idx_json3}");
     assert_eq!(idx_json3.matches("\"kind\":\"repo\"").count(), 1, "{idx_json3}");
 }
+
+#[test]
+fn private_and_macos_tcc_filtering_in_delta_and_paths() {
+    use dq::scanner::is_private_or_tcc_under_root;
+    use std::path::Path;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    fs::create_dir_all(root.join("work")).unwrap();
+    fs::write(root.join("work/ok.txt"), b"ok").unwrap();
+
+    let idx_path = tmp.path().join("home.dqi");
+    let opts = ScanOptions {
+        threads: 2,
+        ..ScanOptions::default()
+    };
+    let scan = scan_tree(&root, &opts).unwrap();
+    build_and_write_index(&scan, &idx_path, 1).unwrap();
+
+    // Create a private `.ssh` folder after initial scan and send delta events for both `.ssh` and `work`
+    fs::create_dir_all(root.join(".ssh")).unwrap();
+    fs::write(root.join(".ssh/id_rsa"), b"secret").unwrap();
+    fs::write(root.join("work/new.txt"), b"hello").unwrap();
+
+    let stats = apply_delta_update(
+        &idx_path,
+        &[
+            DirtyEvent {
+                path: root.clone(),
+                rescan_subtree: false,
+            },
+            DirtyEvent {
+                path: root.join(".ssh"),
+                rescan_subtree: false,
+            },
+            DirtyEvent {
+                path: root.join("work"),
+                rescan_subtree: false,
+            },
+        ],
+        &opts,
+        2,
+    )
+    .unwrap();
+    assert_eq!(stats.dirty_dirs_processed, 2); // root + work; `.ssh` event dropped!
+    let idx = MmapIndex::open(&idx_path).unwrap();
+    assert!(idx.lookup_path(&root.join(".ssh")).is_none());
+    assert!(idx.lookup_path(&root.join(".ssh/id_rsa")).is_none());
+    assert!(idx.lookup_path(&root.join("work/new.txt")).is_some());
+
+    // macOS TCC path guard checks
+    #[cfg(target_os = "macos")]
+    {
+        let home = Path::new("/Users/alice");
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Desktop")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Desktop/shot.png")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Music")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Music/Music/Media")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Documents/tax.pdf")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Downloads/a.dmg")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Pictures/a.jpg")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Movies/clip.mov")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Library/Calendars/x")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Library/Safari/History.db")));
+        assert!(is_private_or_tcc_under_root(
+            home,
+            Path::new("/Users/alice/Library/Application Support/AddressBook/x")
+        ));
+        // Nested project dirs named Desktop or Music MUST NOT be skipped!
+        assert!(!is_private_or_tcc_under_root(home, Path::new("/Users/alice/Projects/app/Desktop")));
+        assert!(!is_private_or_tcc_under_root(home, Path::new("/Users/alice/Projects/app/Music")));
+        // Explicit scan of ~/Downloads itself MUST NOT skip entries inside it!
+        assert!(!is_private_or_tcc_under_root(
+            Path::new("/Users/alice/Downloads"),
+            Path::new("/Users/alice/Downloads/archive.tar.gz")
+        ));
+    }
+    let _ = is_private_or_tcc_under_root(Path::new("/tmp"), Path::new("/tmp/.ssh/id_rsa"));
+}

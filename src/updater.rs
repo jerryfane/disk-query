@@ -18,7 +18,10 @@ use crate::format::{
 };
 use crate::fuzzy::char_mask_v2;
 use crate::index::{apply_signed_u32, apply_signed_u64, MmapIndex};
-use crate::scanner::{read_dir_entries, scan_tree, unpack_ref, ScanOptions, ROOT_REF};
+use crate::scanner::{
+    is_macos_tcc_dir, is_private_dir_name, is_private_or_tcc_under_root, read_dir_entries,
+    scan_tree, unpack_ref, ScanOptions, ROOT_REF,
+};
 
 #[derive(Debug, Clone)]
 pub struct DirtyEvent {
@@ -105,6 +108,9 @@ pub fn apply_delta_update_with_mode(
                 continue;
             }
         }
+        if opts.skip_private && is_private_or_tcc_under_root(&root_path, &p) {
+            continue;
+        }
         while !p.is_dir() {
             if p == root_path {
                 break;
@@ -116,6 +122,9 @@ pub fn apply_delta_update_with_mode(
             }
         }
         if !p.starts_with(&root_path) {
+            continue;
+        }
+        if opts.skip_private && is_private_or_tcc_under_root(&root_path, &p) {
             continue;
         }
         let e = dir_map.entry(p).or_insert(false);
@@ -280,8 +289,16 @@ pub fn apply_delta_update_with_mode(
         let mut modified_or_new_entries: Vec<(Option<NodeRef>, crate::scanner::DirEntryMeta)> =
             Vec::new();
 
+        let dir_path_bytes = dir_path.as_os_str().as_bytes();
         for entry in live_entries {
             if opts.one_file_system && entry.dev != 0 && entry.dev != root_dev {
+                continue;
+            }
+            if entry.kind == KIND_DIR
+                && opts.skip_private
+                && (is_private_dir_name(&entry.name)
+                    || is_macos_tcc_dir(dir_path_bytes, &entry.name))
+            {
                 continue;
             }
             if let Some((old_ref, seen)) = old_by_name.get_mut(entry.name.as_slice()) {

@@ -115,6 +115,113 @@ pub fn is_private_dir_name(name: &[u8]) -> bool {
     )
 }
 
+/// Returns true if `parent_path` is a macOS user home directory (`/Users/<user>`).
+#[cfg(target_os = "macos")]
+#[inline]
+fn is_macos_user_home_bytes(parent_path: &[u8]) -> bool {
+    let Some(rest) = parent_path.strip_prefix(b"/Users/") else {
+        return false;
+    };
+    let rest = rest.strip_suffix(b"/").unwrap_or(rest);
+    !rest.is_empty() && !rest.contains(&b'/')
+}
+
+/// Returns true if `parent_path` is `/Users/<user>/<subpath>`.
+#[cfg(target_os = "macos")]
+#[inline]
+fn is_macos_user_subpath_bytes(parent_path: &[u8], subpath: &[u8]) -> bool {
+    let Some(rest) = parent_path.strip_prefix(b"/Users/") else {
+        return false;
+    };
+    let Some(slash) = rest.iter().position(|&b| b == b'/') else {
+        return false;
+    };
+    if slash == 0 {
+        return false;
+    }
+    let after_user = &rest[slash + 1..];
+    let after_user = after_user.strip_suffix(b"/").unwrap_or(after_user);
+    after_user == subpath
+}
+
+/// macOS TCC-protected directories that trigger interactive system consent popups
+/// ("“dq” would like to access files in your Desktop/Music/Documents/Downloads folder")
+/// when opened by background LaunchAgents or unbundled CLI tools.
+/// Checked *before* `openat()` / `read_dir_entries()` when `skip_private` is enabled.
+#[cfg(target_os = "macos")]
+#[inline]
+pub fn is_macos_tcc_dir(parent_path: &[u8], name: &[u8]) -> bool {
+    if name.ends_with(b".photoslibrary") {
+        return true;
+    }
+    if is_macos_user_home_bytes(parent_path) {
+        return matches!(
+            name,
+            b"Desktop" | b"Documents" | b"Downloads" | b"Music" | b"Pictures" | b"Movies"
+        );
+    }
+    if is_macos_user_subpath_bytes(parent_path, b"Library") {
+        return matches!(
+            name,
+            b"Calendars"
+                | b"Contacts"
+                | b"Reminders"
+                | b"Safari"
+                | b"HomeKit"
+                | b"Suggestions"
+                | b"PersonalizationPortrait"
+                | b"Photos"
+                | b"Mobile Documents"
+                | b"Accounts"
+                | b"Biome"
+                | b"CoreDuet"
+                | b"Trial"
+                | b"Weather"
+                | b"CloudStorage"
+        );
+    }
+    if is_macos_user_subpath_bytes(parent_path, b"Library/Application Support") {
+        return matches!(
+            name,
+            b"AddressBook"
+                | b"CallHistoryDB"
+                | b"CallHistoryTransactions"
+                | b"CloudDocs"
+                | b"FileProvider"
+                | b"MobileSync"
+                | b"com.apple.TCC"
+        );
+    }
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+#[inline]
+pub fn is_macos_tcc_dir(_parent_path: &[u8], _name: &[u8]) -> bool {
+    false
+}
+
+/// Returns true if `path` enters any private or macOS TCC-protected directory strictly below
+/// `root_path`. Checking only components under `root_path` ensures an explicit `dq scan ~/Downloads`
+/// still works while `dq scan ~` / `dq watch ~` never trigger macOS TCC popups.
+pub fn is_private_or_tcc_under_root(root_path: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root_path) else {
+        return false;
+    };
+    let mut cur = root_path.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(name_os) = comp else {
+            continue;
+        };
+        let name = name_os.as_bytes();
+        if is_private_dir_name(name) || is_macos_tcc_dir(cur.as_os_str().as_bytes(), name) {
+            return true;
+        }
+        cur.push(name_os);
+    }
+    false
+}
+
 /// Compact scan-time node stored in per-thread local slabs (zero global mutex contention).
 #[derive(Debug, Clone, Copy)]
 pub struct RawNode {
@@ -411,7 +518,10 @@ fn walk_open_fd(
                             },
                         );
                     } else if kind == KIND_DIR {
-                        if ctx.opts.skip_private && is_private_dir_name(name) {
+                        if ctx.opts.skip_private
+                            && (is_private_dir_name(name)
+                                || is_macos_tcc_dir(&ctx.path_buf[..base_path_len], name))
+                        {
                             return;
                         }
                         if let Some(ref rules) = ctx.opts.ignore_rules {
@@ -528,7 +638,10 @@ fn walk_open_fd(
                             },
                         );
                     } else if kind == KIND_DIR {
-                        if ctx.opts.skip_private && is_private_dir_name(name) {
+                        if ctx.opts.skip_private
+                            && (is_private_dir_name(name)
+                                || is_macos_tcc_dir(&ctx.path_buf[..base_path_len], name))
+                        {
                             return;
                         }
                         if let Some(ref rules) = ctx.opts.ignore_rules {
