@@ -1,6 +1,5 @@
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,6 +9,7 @@ use memmap2::Mmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::format::{KIND_DIR, KIND_FILE, KIND_SYMLINK};
+use crate::platform::{bytes_to_os_string, canonicalize_clean, os_str_bytes, path_bytes};
 #[cfg(not(target_os = "linux"))]
 use crate::scanner::read_dir_entries;
 use crate::scanner::{pack_ref, stat_path, RawNode, ScanResult, WorkerSlab, ROOT_REF};
@@ -375,12 +375,12 @@ pub fn scan_git_tree(
     tracked_only: bool,
 ) -> io::Result<ScanResult> {
     let start = Instant::now();
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let canonical_root = canonicalize_clean(root);
     let root_meta = stat_path(&canonical_root)?;
     let root_name_bytes = canonical_root
         .file_name()
-        .map(|s| s.as_bytes().to_vec())
-        .unwrap_or_else(|| canonical_root.as_os_str().as_bytes().to_vec());
+        .map(|s| os_str_bytes(s).into_owned())
+        .unwrap_or_else(|| path_bytes(&canonical_root).into_owned());
 
     // Discover git repos: either `canonical_root` itself is a repo, or it's a multi-repo workspace!
     let mut repos: Vec<(Vec<u8>, PathBuf, PathBuf)> = Vec::new();
@@ -593,14 +593,15 @@ fn discover_child_repos(
             continue;
         }
         let name = ent.file_name();
-        let nb = name.as_bytes();
+        let nb_cow = os_str_bytes(&name);
+        let nb = nb_cow.as_ref();
         if nb.starts_with(b".") || nb == b"target" || nb == b"node_modules" {
             continue;
         }
         let child = ent.path();
         if let Some(gd) = resolve_git_dir(&child) {
             if let Ok(rel) = child.strip_prefix(base) {
-                out.push((rel.as_os_str().as_bytes().to_vec(), child, gd));
+                out.push((path_bytes(rel).into_owned(), child, gd));
             }
         } else {
             discover_child_repos(base, &child, depth + 1, max_depth, out);
@@ -737,7 +738,7 @@ fn walk_untracked_parallel(
                     #[cfg(target_os = "linux")]
                     {
                         use crate::scanner::linux::{open_dir_fd, read_dir_dents_only, statx_at};
-                        if let Ok(fd) = open_dir_fd(None, dir_abs.as_os_str().as_bytes()) {
+                        if let Ok(fd) = open_dir_fd(None, path_bytes(&dir_abs).as_ref()) {
                             dents.clear();
                             let mut has_local_gi = false;
                             if read_dir_dents_only(fd.0, &mut scratch, |name, d_type, d_ino| {
@@ -774,7 +775,7 @@ fn walk_untracked_parallel(
                                     }
                                     if is_dir {
                                         let child_abs =
-                                            dir_abs.join(std::ffi::OsStr::from_bytes(name));
+                                            dir_abs.join(bytes_to_os_string(name));
                                         subdirs.push((
                                             child_abs,
                                             child_rel.clone(),
@@ -793,7 +794,7 @@ fn walk_untracked_parallel(
                                             });
                                         if kind == KIND_DIR {
                                             let child_abs =
-                                                dir_abs.join(std::ffi::OsStr::from_bytes(name));
+                                                dir_abs.join(bytes_to_os_string(name));
                                             subdirs.push((
                                                 child_abs,
                                                 child_rel.clone(),
@@ -839,7 +840,7 @@ fn walk_untracked_parallel(
                                 }
                                 if is_dir {
                                     let child_abs =
-                                        dir_abs.join(std::ffi::OsStr::from_bytes(&ent.name));
+                                        dir_abs.join(bytes_to_os_string(&ent.name));
                                     subdirs.push((child_abs, child_rel.clone(), Arc::clone(&rules)));
                                 } else if !tracked_set.contains(&child_rel) {
                                     local_out.push(RawGitItem {
@@ -956,7 +957,7 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
                     let dir_abs = if dir_rel.is_empty() {
                         canonical_ref.to_path_buf()
                     } else {
-                        canonical_ref.join(std::ffi::OsStr::from_bytes(dir_rel))
+                        canonical_ref.join(bytes_to_os_string(dir_rel))
                     };
 
                     tracked_lookup.clear();
@@ -974,7 +975,7 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
                     #[cfg(target_os = "linux")]
                     {
                         use crate::scanner::linux::{open_dir_fd, read_dir_dents_only, statx_at};
-                        let Ok(fd) = open_dir_fd(None, dir_abs.as_os_str().as_bytes()) else {
+                        let Ok(fd) = open_dir_fd(None, path_bytes(&dir_abs).as_ref()) else {
                             for &ei in idx_list {
                                 local_del.push(String::from_utf8_lossy(&entries_ref[ei].path).into_owned());
                             }
@@ -1008,7 +1009,7 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
                                     if mtime_sec == ent.mtime_sec {
                                         return;
                                     }
-                                    let file_abs = dir_abs.join(std::ffi::OsStr::from_bytes(name));
+                                    let file_abs = dir_abs.join(bytes_to_os_string(name));
                                     if !git_blob_sha1_matches(&file_abs, true, &ent.sha1) {
                                         local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
                                     }
@@ -1020,7 +1021,7 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
                                 if self_size != ent.file_size {
                                     local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
                                 } else {
-                                    let file_abs = dir_abs.join(std::ffi::OsStr::from_bytes(name));
+                                    let file_abs = dir_abs.join(bytes_to_os_string(name));
                                     if !git_blob_sha1_matches(&file_abs, false, &ent.sha1) {
                                         local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
                                     }
@@ -1040,7 +1041,7 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
                                 if !r.is_ignored(&child_rel, name, is_dir) {
                                     if is_dir {
                                         local_extra_dirs.push((
-                                            dir_abs.join(std::ffi::OsStr::from_bytes(name)),
+                                            dir_abs.join(bytes_to_os_string(name)),
                                             child_rel.clone(),
                                         ));
                                     } else {
@@ -1085,7 +1086,7 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
                                     if live.mtime_sec == ent.mtime_sec {
                                         continue;
                                     }
-                                    let file_abs = dir_abs.join(std::ffi::OsStr::from_bytes(&live.name));
+                                    let file_abs = dir_abs.join(bytes_to_os_string(&live.name));
                                     if !git_blob_sha1_matches(&file_abs, true, &ent.sha1) {
                                         local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
                                     }
@@ -1099,7 +1100,7 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
                                     local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
                                 } else {
                                     // Size matches but mtime changed -> verify exact Git blob SHA-1!
-                                    let file_abs = dir_abs.join(std::ffi::OsStr::from_bytes(&live.name));
+                                    let file_abs = dir_abs.join(bytes_to_os_string(&live.name));
                                     if !git_blob_sha1_matches(&file_abs, false, &ent.sha1) {
                                         local_mod.push(String::from_utf8_lossy(&ent.path).into_owned());
                                     }
@@ -1115,7 +1116,7 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
                                 if !r.is_ignored(&child_rel, &live.name, is_dir) {
                                     if is_dir {
                                         local_extra_dirs.push((
-                                            dir_abs.join(std::ffi::OsStr::from_bytes(&live.name)),
+                                            dir_abs.join(bytes_to_os_string(&live.name)),
                                             child_rel.clone(),
                                         ));
                                     } else {
@@ -1166,7 +1167,7 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
             #[cfg(target_os = "linux")]
             {
                 use crate::scanner::linux::{open_dir_fd, read_dir_dents_only, statx_at};
-                if let Ok(fd) = open_dir_fd(None, d_abs.as_os_str().as_bytes()) {
+                if let Ok(fd) = open_dir_fd(None, path_bytes(&d_abs).as_ref()) {
                     let _ = read_dir_dents_only(fd.0, &mut scratch, |name, d_type, _ino| {
                         c_rel.clear();
                         c_rel.extend_from_slice(&d_rel);
@@ -1183,7 +1184,7 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
                         if is_dir {
                             if !tracked_dirs.contains(c_rel.as_slice()) {
                                 stack.push((
-                                    d_abs.join(std::ffi::OsStr::from_bytes(name)),
+                                    d_abs.join(bytes_to_os_string(name)),
                                     c_rel.clone(),
                                 ));
                             }
@@ -1208,7 +1209,7 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
                         if is_dir {
                             if !tracked_dirs.contains(c_rel.as_slice()) {
                                 stack.push((
-                                    d_abs.join(std::ffi::OsStr::from_bytes(&ent.name)),
+                                    d_abs.join(bytes_to_os_string(&ent.name)),
                                     c_rel.clone(),
                                 ));
                             }
@@ -1242,7 +1243,7 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
 fn git_blob_sha1_matches(path: &Path, is_symlink: bool, expected: &[u8; 20]) -> bool {
     let data = if is_symlink {
         match fs::read_link(path) {
-            Ok(t) => t.as_os_str().as_bytes().to_vec(),
+            Ok(t) => path_bytes(&t).into_owned(),
             Err(_) => return false,
         }
     } else {

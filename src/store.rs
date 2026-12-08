@@ -1,13 +1,12 @@
-use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::format::{
     delta_path_for, fmask_path_for, history_path_for, meta_path_for, prev_path_for,
     trigram_path_for, FileHeader, MAGIC, VERSION,
 };
+use crate::platform::{bytes_to_os_string, canonicalize_clean, home_dir, path_bytes};
 
 /// Metadata read quickly from the first few KB of a `.dqi` file (zero full-file mmap).
 #[derive(Debug, Clone)]
@@ -48,10 +47,10 @@ pub fn cache_dir() -> PathBuf {
             return PathBuf::from(custom);
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".cache/dq");
+    if let Some(home) = home_dir() {
+        return home.join(".cache").join("dq");
     }
-    PathBuf::from(".cache/dq")
+    PathBuf::from(".cache").join("dq")
 }
 
 pub fn trees_dir() -> PathBuf {
@@ -73,10 +72,13 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 /// Deterministic human-readable index filename for a canonical root path, e.g. `revofusion-3a7f9c12.dqi`.
 pub fn index_filename_for_root(canonical_root: &Path) -> String {
-    let bytes = canonical_root.as_os_str().as_bytes();
+    let bytes_cow = path_bytes(canonical_root);
+    let bytes = bytes_cow.as_ref();
     let hash = (fnv1a_64(bytes) as u32) ^ ((fnv1a_64(bytes) >> 32) as u32);
     let raw_slug = if bytes == b"/" {
         "root".to_string()
+    } else if bytes.len() >= 2 && bytes[1] == b':' && bytes.len() <= 3 {
+        format!("drive-{}", (bytes[0] as char).to_ascii_lowercase())
     } else {
         canonical_root
             .file_name()
@@ -128,7 +130,7 @@ pub fn read_index_entry(path: &Path, is_repo: bool) -> Option<IndexEntry> {
     }
     let mut rbuf = vec![0u8; rlen];
     f.read_exact(&mut rbuf).ok()?;
-    let root = PathBuf::from(OsStr::from_bytes(&rbuf));
+    let root = PathBuf::from(bytes_to_os_string(&rbuf));
     Some(IndexEntry {
         path: path.to_path_buf(),
         root,
@@ -261,7 +263,7 @@ pub fn resolve_index_for_query(
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
-    let hint = raw_hint.canonicalize().unwrap_or(raw_hint);
+    let hint = canonicalize_clean(&raw_hint);
 
     let all = discover_indexes(true);
     if all.is_empty() {

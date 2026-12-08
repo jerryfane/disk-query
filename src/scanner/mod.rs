@@ -1,4 +1,3 @@
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,17 +9,19 @@ use rustc_hash::FxHashSet;
 
 #[cfg(target_os = "macos")]
 use crate::format::FLAG_COW_SHARED;
-use crate::format::{
-    FLAG_HARDLINK_DEDUP, FLAG_MULTI_LINK, FLAG_READ_ERROR, KIND_DIR, KIND_FILE, KIND_OTHER,
-    KIND_SYMLINK,
-};
+#[cfg(not(windows))]
+use crate::format::{FLAG_HARDLINK_DEDUP, FLAG_MULTI_LINK, KIND_OTHER, KIND_SYMLINK};
+use crate::format::{FLAG_READ_ERROR, KIND_DIR, KIND_FILE};
 use crate::git::GitIgnoreRules;
+use crate::platform::{canonicalize_clean, home_dir, os_str_bytes, path_bytes};
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+pub(crate) mod windows;
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod fallback;
 
 pub const ROOT_REF: u64 = u64::MAX;
@@ -68,7 +69,9 @@ impl Default for ScanOptions {
         let threads = macos::default_optimal_threads();
         #[cfg(target_os = "linux")]
         let threads = linux::default_optimal_threads();
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        let threads = windows::default_optimal_threads();
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         let threads = thread::available_parallelism()
             .map(|n| n.get().clamp(2, 64))
             .unwrap_or(8);
@@ -93,12 +96,14 @@ pub fn set_current_thread_background() {
     macos::set_worker_qos(true);
     #[cfg(target_os = "linux")]
     linux::set_worker_qos(true);
+    #[cfg(windows)]
+    windows::set_worker_qos(true);
 }
 
 /// Automatically load `~/.config/dq/ignore` (`.gitignore` syntax) if present.
 pub fn load_default_sq_ignore() -> Option<Arc<GitIgnoreRules>> {
-    let home = std::env::var_os("HOME")?;
-    let p = PathBuf::from(home).join(".config/dq/ignore");
+    let home = home_dir()?;
+    let p = home.join(".config").join("dq").join("ignore");
     if !p.is_file() {
         return None;
     }
@@ -226,8 +231,9 @@ pub fn is_private_or_tcc_under_root(root_path: &Path, path: &Path) -> bool {
         let std::path::Component::Normal(name_os) = comp else {
             continue;
         };
-        let name = name_os.as_bytes();
-        if is_private_dir_name(name) || is_macos_tcc_dir(cur.as_os_str().as_bytes(), name) {
+        let name_cow = os_str_bytes(name_os);
+        let name = name_cow.as_ref();
+        if is_private_dir_name(name) || is_macos_tcc_dir(path_bytes(&cur).as_ref(), name) {
             return true;
         }
         cur.push(name_os);
@@ -336,6 +342,7 @@ impl ShardedInodeSet {
 struct DirTask {
     parent_ref: u64,
     path_bytes: Vec<u8>,
+    #[cfg_attr(windows, allow(dead_code))]
     expected_entries: u32,
     #[cfg(target_os = "linux")]
     parent_dev: u64,
@@ -354,7 +361,11 @@ pub fn read_dir_entries(path: &Path, scratch: &mut Vec<u8>) -> Result<Vec<DirEnt
     {
         linux::read_dir_fast(path, scratch)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        windows::read_dir_bulk_win(path, scratch)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = scratch;
         fallback::read_dir_posix(path)
@@ -363,30 +374,38 @@ pub fn read_dir_entries(path: &Path, scratch: &mut Vec<u8>) -> Result<Vec<DirEnt
 
 /// Stat a single path (non-following) to get root or entry metadata.
 pub fn stat_path(path: &Path) -> Result<RootMeta, std::io::Error> {
-    use std::ffi::CString;
-    let cpath = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL in path"))?;
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::lstat(cpath.as_ptr(), &mut st) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
+    #[cfg(windows)]
+    {
+        return windows::stat_path_win(path);
     }
-    let kind = match st.st_mode & libc::S_IFMT {
-        libc::S_IFREG => KIND_FILE,
-        libc::S_IFDIR => KIND_DIR,
-        libc::S_IFLNK => KIND_SYMLINK,
-        _ => KIND_OTHER,
-    };
-    let alloc = (st.st_blocks.max(0) as u64).saturating_mul(512);
-    let size = st.st_size.max(0) as u64;
-    Ok(RootMeta {
-        kind,
-        self_alloc: if kind == KIND_FILE { alloc } else { 0 },
-        self_size: if kind == KIND_FILE { size } else { 0 },
-        mtime_sec: st.st_mtime as i64,
-        inode: st.st_ino as u64,
-        dev: st.st_dev as u64,
-    })
+    #[cfg(not(windows))]
+    {
+        use std::ffi::CString;
+        let cpath = CString::new(path_bytes(path).as_ref()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL in path")
+        })?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::lstat(cpath.as_ptr(), &mut st) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let kind = match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG => KIND_FILE,
+            libc::S_IFDIR => KIND_DIR,
+            libc::S_IFLNK => KIND_SYMLINK,
+            _ => KIND_OTHER,
+        };
+        let alloc = (st.st_blocks.max(0) as u64).saturating_mul(512);
+        let size = st.st_size.max(0) as u64;
+        Ok(RootMeta {
+            kind,
+            self_alloc: if kind == KIND_FILE { alloc } else { 0 },
+            self_size: if kind == KIND_FILE { size } else { 0 },
+            mtime_sec: st.st_mtime as i64,
+            inode: st.st_ino as u64,
+            dev: st.st_dev as u64,
+        })
+    }
 }
 
 #[inline]
@@ -413,9 +432,9 @@ fn is_skipped_bytes(full_path: &[u8], options: &ScanOptions, _root_is_slash: boo
                 return true;
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
-            let _ = root_is_slash;
+            let _ = _root_is_slash;
             if full_path == b"/proc" || full_path == b"/sys" || full_path == b"/dev" {
                 return true;
             }
@@ -423,7 +442,7 @@ fn is_skipped_bytes(full_path: &[u8], options: &ScanOptions, _root_is_slash: boo
     }
     if !options.exclude_paths.is_empty() {
         for ex in &options.exclude_paths {
-            if full_path == ex.as_os_str().as_bytes() {
+            if full_path == path_bytes(ex).as_ref() {
                 return true;
             }
         }
@@ -437,6 +456,7 @@ struct LocalChildDir {
     node_local_idx: usize,
     name_off: usize,
     name_len: usize,
+    #[cfg_attr(windows, allow(dead_code))]
     expected_entries: u32,
     #[cfg(target_os = "linux")]
     inode: u64,
@@ -862,13 +882,211 @@ fn walk_open_fd(
     ctx.dir_stack.truncate(sub_start);
 }
 
+#[cfg(windows)]
+struct WinWorkerCtx<'a> {
+    worker_id: usize,
+    num_threads: usize,
+    root_dev: u64,
+    opts: &'a ScanOptions,
+    local_q: &'a Worker<DirTask>,
+    pending: &'a AtomicUsize,
+    idle_workers: &'a AtomicUsize,
+    read_errors: &'a AtomicUsize,
+    slab: &'a mut WorkerSlab,
+    scratch: &'a mut Vec<u8>,
+    path_buf: &'a mut Vec<u8>,
+    dir_stack: &'a mut Vec<LocalChildDir>,
+}
+
+/// Hybrid local `NtCreateFile(RootDirectory)` DFS + demand-driven work-stealing walk on Windows.
+/// Uses `NtQueryDirectoryFile(FileIdFullDirectoryInformation)` (128 KiB buffer) so every directory
+/// returns filename, allocated size, apparent size, mtime, and 64-bit FileId in one kernel call!
+#[cfg(windows)]
+fn walk_open_win_handle(
+    ctx: &mut WinWorkerCtx<'_>,
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    parent_ref: u64,
+    depth: usize,
+) {
+    let sub_start = ctx.dir_stack.len();
+    let base_path_len = ctx.path_buf.len();
+    let has_exclusions = !ctx.opts.exclude_paths.is_empty();
+    let mut dir_files = 0u64;
+    let mut dir_dirs = 0u64;
+    let mut dir_bytes = 0u64;
+
+    let res = windows::read_dir_handle_visit(
+        handle,
+        ctx.scratch,
+        |name, kind, self_alloc, self_size, mtime_sec, inode| {
+            if kind == KIND_FILE {
+                dir_files += 1;
+                dir_bytes = dir_bytes.saturating_add(self_alloc);
+                ctx.slab.push_node(
+                    name,
+                    RawNode {
+                        parent_ref,
+                        name_offset: 0,
+                        name_len: 0,
+                        flags: KIND_FILE,
+                        self_alloc,
+                        self_size,
+                        mtime_sec,
+                        inode,
+                        dev: ctx.root_dev,
+                    },
+                );
+            } else if kind == KIND_DIR {
+                if ctx.opts.skip_private && is_private_dir_name(name) {
+                    return;
+                }
+                if let Some(ref rules) = ctx.opts.ignore_rules {
+                    if rules.is_ignored(name, name, true) {
+                        return;
+                    }
+                }
+                if has_exclusions {
+                    ctx.path_buf.truncate(base_path_len);
+                    if !ctx.path_buf.ends_with(b"\\") && !ctx.path_buf.ends_with(b"/") {
+                        ctx.path_buf.push(b'\\');
+                    }
+                    ctx.path_buf.extend_from_slice(name);
+                    let skip = is_skipped_bytes(ctx.path_buf, ctx.opts, false);
+                    ctx.path_buf.truncate(base_path_len);
+                    if skip {
+                        return;
+                    }
+                }
+                let name_off = ctx.slab.names.len();
+                dir_dirs += 1;
+                let local_idx = ctx.slab.push_node(
+                    name,
+                    RawNode {
+                        parent_ref,
+                        name_offset: 0,
+                        name_len: 0,
+                        flags: KIND_DIR,
+                        self_alloc: 0,
+                        self_size: 0,
+                        mtime_sec,
+                        inode,
+                        dev: ctx.root_dev,
+                    },
+                );
+                ctx.dir_stack.push(LocalChildDir {
+                    node_local_idx: local_idx,
+                    name_off,
+                    name_len: name.len().min(u16::MAX as usize),
+                    expected_entries: u32::MAX,
+                });
+            } else {
+                ctx.slab.push_node(
+                    name,
+                    RawNode {
+                        parent_ref,
+                        name_offset: 0,
+                        name_len: 0,
+                        flags: kind,
+                        self_alloc: 0,
+                        self_size: 0,
+                        mtime_sec,
+                        inode,
+                        dev: ctx.root_dev,
+                    },
+                );
+            }
+        },
+    );
+
+    let sub_end = ctx.dir_stack.len();
+    if let Some(ref prog) = ctx.opts.progress {
+        if dir_files > 0 {
+            prog.files.fetch_add(dir_files, Ordering::Relaxed);
+        }
+        if dir_dirs > 0 {
+            prog.dirs.fetch_add(dir_dirs, Ordering::Relaxed);
+        }
+        if dir_bytes > 0 {
+            prog.bytes.fetch_add(dir_bytes, Ordering::Relaxed);
+        }
+    }
+    if res.is_err() {
+        ctx.dir_stack.truncate(sub_start);
+        ctx.read_errors.fetch_add(1, Ordering::Relaxed);
+        let (pw, pidx) = unpack_ref(parent_ref);
+        if pw == ctx.worker_id && pidx < ctx.slab.nodes.len() {
+            ctx.slab.nodes[pidx].flags |= FLAG_READ_ERROR;
+        }
+        return;
+    }
+
+    let mut spilled = 0usize;
+    for idx in sub_start..sub_end {
+        let sd = ctx.dir_stack[idx];
+        let child_ref = pack_ref(ctx.worker_id, sd.node_local_idx);
+        let remaining = sub_end - idx;
+
+        let idle_now = ctx.idle_workers.load(Ordering::Relaxed);
+        let want_spill = depth >= 40
+            || (remaining > 1
+                && (idle_now > 0
+                    || (spilled < 2
+                        && ctx.pending.load(Ordering::Relaxed) < ctx.num_threads * 2)));
+
+        if want_spill {
+            let mut full = Vec::with_capacity(base_path_len + 1 + sd.name_len);
+            full.extend_from_slice(&ctx.path_buf[..base_path_len]);
+            if !full.ends_with(b"\\") && !full.ends_with(b"/") {
+                full.push(b'\\');
+            }
+            full.extend_from_slice(&ctx.slab.names[sd.name_off..sd.name_off + sd.name_len]);
+            ctx.pending.fetch_add(1, Ordering::AcqRel);
+            ctx.local_q.push(DirTask {
+                parent_ref: child_ref,
+                path_bytes: full,
+                expected_entries: u32::MAX,
+            });
+            spilled += 1;
+            continue;
+        }
+
+        let child_name = &ctx.slab.names[sd.name_off..sd.name_off + sd.name_len];
+        match windows::open_dir_handle_rel(handle, child_name) {
+            Ok(child_h) => {
+                ctx.path_buf.truncate(base_path_len);
+                if !ctx.path_buf.ends_with(b"\\") && !ctx.path_buf.ends_with(b"/") {
+                    ctx.path_buf.push(b'\\');
+                }
+                ctx.path_buf.extend_from_slice(child_name);
+
+                walk_open_win_handle(ctx, child_h.0, child_ref, depth + 1);
+                drop(child_h);
+                ctx.path_buf.truncate(base_path_len);
+            }
+            Err(_) => {
+                ctx.read_errors.fetch_add(1, Ordering::Relaxed);
+                ctx.slab.nodes[sd.node_local_idx].flags |= FLAG_READ_ERROR;
+            }
+        }
+    }
+    ctx.dir_stack.truncate(sub_start);
+}
+
 /// Full parallel work-stealing + local-openat-DFS scan of `root`.
+/// On Windows volume roots (with admin rights), uses the direct raw NTFS `$MFT` reader first!
 pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::io::Error> {
+    #[cfg(windows)]
+    {
+        if let Some(mft_res) = windows::try_scan_ntfs_mft(root, options)? {
+            return Ok(mft_res);
+        }
+    }
+
     let start = Instant::now();
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let canonical_root = canonicalize_clean(root);
     let root_meta = stat_path(&canonical_root)?;
     let root_dev = root_meta.dev;
-    let root_is_slash = canonical_root.as_os_str().as_bytes() == b"/";
+    let root_is_slash = path_bytes(&canonical_root).as_ref() == b"/";
     #[cfg(target_os = "linux")]
     let root_is_zfs = linux::is_zfs_path(&canonical_root);
 
@@ -886,7 +1104,7 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
         pending.fetch_add(1, Ordering::AcqRel);
         injector.push(DirTask {
             parent_ref: pack_ref(0, 0),
-            path_bytes: canonical_root.as_os_str().as_bytes().to_vec(),
+            path_bytes: path_bytes(&canonical_root).into_owned(),
             expected_entries: u32::MAX,
             #[cfg(target_os = "linux")]
             parent_dev: root_dev,
@@ -918,14 +1136,16 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
             let opts = options.clone();
             let root_name_bytes = canonical_root
                 .file_name()
-                .map(|s| s.as_bytes().to_vec())
-                .unwrap_or_else(|| canonical_root.as_os_str().as_bytes().to_vec());
+                .map(|s| os_str_bytes(s).into_owned())
+                .unwrap_or_else(|| path_bytes(&canonical_root).into_owned());
 
             handles.push(scope.spawn(move || {
                 #[cfg(target_os = "macos")]
                 macos::set_worker_qos(opts.background);
                 #[cfg(target_os = "linux")]
                 linux::set_worker_qos(opts.background);
+                #[cfg(windows)]
+                windows::set_worker_qos(opts.background);
 
                 let mut slab = WorkerSlab::with_capacity(1_024, 16 * 1024);
                 let mut scratch = vec![0u8; 128 * 1024];
@@ -1088,7 +1308,41 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
                         }
                     }
 
-                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    #[cfg(windows)]
+                    {
+                        let _ = (&hardlinks, &visited_cross_dirs, root_is_slash);
+                        let p = PathBuf::from(crate::platform::bytes_to_os_string(&task.path_bytes));
+                        match windows::open_dir_handle_abs(&p) {
+                            Ok(dir_h) => {
+                                path_buf.clear();
+                                path_buf.extend_from_slice(&task.path_bytes);
+                                let mut ctx = WinWorkerCtx {
+                                    worker_id,
+                                    num_threads,
+                                    root_dev,
+                                    opts: &opts,
+                                    local_q: &local_q,
+                                    pending: &pending,
+                                    idle_workers: &idle_workers,
+                                    read_errors: &read_errors,
+                                    slab: &mut slab,
+                                    scratch: &mut scratch,
+                                    path_buf: &mut path_buf,
+                                    dir_stack: &mut dir_stack,
+                                };
+                                walk_open_win_handle(&mut ctx, dir_h.0, task.parent_ref, 0);
+                            }
+                            Err(_) => {
+                                read_errors.fetch_add(1, Ordering::Relaxed);
+                                let (pw, pidx) = unpack_ref(task.parent_ref);
+                                if pw == worker_id && pidx < slab.nodes.len() {
+                                    slab.nodes[pidx].flags |= FLAG_READ_ERROR;
+                                }
+                            }
+                        }
+                    }
+
+                    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                     {
                         use std::ffi::OsStr;
                         let p = Path::new(OsStr::from_bytes(&task.path_bytes));

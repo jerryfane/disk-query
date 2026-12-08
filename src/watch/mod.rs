@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use crate::builder::build_and_write_index;
 use crate::format::format_bytes;
 use crate::index::MmapIndex;
+use crate::platform::canonicalize_clean;
 use crate::scanner::{scan_tree, ScanOptions};
 use crate::updater::{
     apply_delta_update, apply_delta_update_with_mode, run_delta_subprocess, run_scan_subprocess,
@@ -19,6 +20,8 @@ use crate::updater::{
 pub mod macos_fsevents;
 #[cfg(target_os = "linux")]
 pub mod linux_watch;
+#[cfg(windows)]
+pub mod windows_watch;
 
 /// Run a daemon delta flush inside a short-lived child `dq _apply-events` process so the OS
 /// immediately reclaims 100% of mmap, heap, and macOS xzone `Malloc Large (empty)` pages
@@ -75,6 +78,24 @@ pub fn current_journal_cursor() -> u64 {
     }
 }
 
+/// Same as `current_journal_cursor()`, plus NTFS USN Change Journal cursor on Windows.
+pub fn current_journal_cursor_for(root: &Path) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = root;
+        macos_fsevents::current_event_id()
+    }
+    #[cfg(windows)]
+    {
+        windows_watch::current_usn_cursor(root)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = root;
+        0
+    }
+}
+
 /// One-shot incremental update of an existing `.dqi` index using the immutable-base +
 /// lightweight `.delta` sidecar overlay (takes milliseconds & writes only KB even on 26M+ files!).
 pub fn update_once(
@@ -83,13 +104,13 @@ pub fn update_once(
     opts: &ScanOptions,
     zfs_dataset: Option<&str>,
 ) -> io::Result<()> {
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let canonical_root = canonicalize_clean(root);
     if !index_path.exists() {
         eprintln!(
             "No existing index at {}; performing initial full scan...",
             index_path.display()
         );
-        let cursor = current_journal_cursor();
+        let cursor = current_journal_cursor_for(&canonical_root);
         let scan = scan_tree(&canonical_root, opts)?;
         let summary = build_and_write_index(&scan, index_path, cursor)?;
         eprintln!(
@@ -169,11 +190,45 @@ pub fn update_once(
         }
     }
 
+    #[cfg(windows)]
+    {
+        let _ = zfs_dataset;
+        if prev_event_id != 0 {
+            let t0 = Instant::now();
+            if let Some((events, new_usn)) =
+                windows_watch::replay_usn_since(&canonical_root, prev_event_id)?
+            {
+                if events.is_empty() {
+                    eprintln!(
+                        "Index already up to date (NTFS USN cursor {} -> {} in {} ms, 0 dirty dirs)",
+                        prev_event_id,
+                        new_usn,
+                        t0.elapsed().as_millis()
+                    );
+                    return Ok(());
+                }
+                let stats = apply_delta_update(index_path, &events, opts, new_usn)?;
+                eprintln!(
+                    "Delta NTFS USN update complete in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc{}",
+                    t0.elapsed().as_millis(),
+                    stats.dirty_dirs_processed,
+                    stats.entries_added,
+                    stats.entries_removed,
+                    stats.entries_modified,
+                    format_bytes(stats.delta_bytes),
+                    format_bytes(stats.root_alloc),
+                    if stats.compacted { " [auto-compacted]" } else { "" }
+                );
+                return Ok(());
+            }
+        }
+    }
+
     #[cfg(not(target_os = "linux"))]
     let _ = zfs_dataset;
 
     // Fallback: fast parallel full rescan
-    let cursor = current_journal_cursor();
+    let cursor = current_journal_cursor_for(&canonical_root);
     let scan = scan_tree(&canonical_root, opts)?;
     let summary = build_and_write_index(&scan, index_path, cursor)?;
     eprintln!(
@@ -196,7 +251,7 @@ pub fn run_watch_daemon(
     flush_interval_secs: u64,
     zfs_dataset: Option<&str>,
 ) -> io::Result<()> {
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let canonical_root = canonicalize_clean(root);
     let flush_interval = Duration::from_secs(flush_interval_secs.max(1));
 
     if !index_path.exists() {
@@ -392,7 +447,55 @@ pub fn run_watch_daemon(
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        let _ = zfs_dataset;
+        let _watcher = windows_watch::start_live_watcher(
+            &canonical_root,
+            Arc::clone(&pending),
+            Arc::clone(&stop),
+        )?;
+        eprintln!(
+            "[dq watch] Starting Windows ReadDirectoryChangesW delta daemon on {} (flush every {}s, usn={})",
+            canonical_root.display(),
+            flush_interval.as_secs(),
+            initial_cursor
+        );
+        let mut cursor = initial_cursor;
+        loop {
+            std::thread::sleep(flush_interval);
+            let batch = {
+                let mut guard = pending.lock().unwrap();
+                std::mem::take(&mut *guard)
+            };
+            if batch.is_empty() {
+                continue;
+            }
+            let t0 = Instant::now();
+            let usn_now = windows_watch::current_usn_cursor(&canonical_root);
+            if usn_now > cursor {
+                cursor = usn_now;
+            } else {
+                cursor = cursor.wrapping_add(1);
+            }
+            let stats = apply_watch_batch(index_path, &batch, opts, cursor)?;
+            drop(batch);
+            reclaim_allocator_memory();
+            eprintln!(
+                "[dq watch] Delta flush in {} ms: {} dirty dirs, +{} -{} ~{} | delta {} -> {} alloc{}",
+                t0.elapsed().as_millis(),
+                stats.dirty_dirs_processed,
+                stats.entries_added,
+                stats.entries_removed,
+                stats.entries_modified,
+                format_bytes(stats.delta_bytes),
+                format_bytes(stats.root_alloc),
+                if stats.compacted { " [auto-compacted]" } else { "" }
+            );
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (pending, stop, initial_cursor, zfs_dataset);
         loop {

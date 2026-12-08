@@ -1,5 +1,4 @@
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -19,6 +18,7 @@ use dq::format::{format_bytes, parse_size, prev_path_for};
 use dq::fuzzy::fuzzy_search;
 use dq::git::{git_status, scan_git_tree};
 use dq::index::MmapIndex;
+use dq::platform::{bytes_to_os_string, canonicalize_clean, home_dir, stderr_is_tty};
 use dq::scanner::{scan_tree, set_current_thread_background, ScanOptions, ScanProgress};
 use dq::service::{
     ensure_watcher_for_index, install_service, service_status, uninstall_service,
@@ -30,7 +30,7 @@ use dq::store::{
 };
 use dq::trigram::{build_trigram_index_with_progress, grep_index, TrigramProgress};
 use dq::updater::{apply_delta_update, compact_index, DirtyEvent};
-use dq::watch::{current_journal_cursor, run_watch_daemon, update_once};
+use dq::watch::{current_journal_cursor_for, run_watch_daemon, update_once};
 
 #[derive(Parser)]
 #[command(
@@ -516,7 +516,7 @@ impl ScanSpinner {
         progress: Option<Arc<ScanProgress>>,
         expected_nodes: Option<u64>,
     ) -> Self {
-        let is_tty = unsafe { libc::isatty(libc::STDERR_FILENO) != 0 };
+        let is_tty = stderr_is_tty();
         let phase = Arc::new(AtomicU8::new(0));
         let total_nodes_final = Arc::new(AtomicU64::new(0));
         if !is_tty {
@@ -640,7 +640,7 @@ struct TrigramSpinner {
 
 impl TrigramSpinner {
     fn start(label: String, progress: Arc<TrigramProgress>) -> Self {
-        let is_tty = unsafe { libc::isatty(libc::STDERR_FILENO) != 0 };
+        let is_tty = stderr_is_tty();
         if !is_tty {
             return Self {
                 progress,
@@ -780,8 +780,8 @@ fn run() -> Result<(), String> {
             }
 
             let total_start = Instant::now();
-            let cursor = current_journal_cursor();
-            let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+            let canonical_root = canonicalize_clean(&root);
+            let cursor = current_journal_cursor_for(&canonical_root);
             let auto_watch = !git
                 && !no_watch
                 && explicit_index.is_none()
@@ -862,7 +862,7 @@ fn run() -> Result<(), String> {
             // to show an estimated progress bar alongside the live spinner!
             let expected_nodes = if !git {
                 MmapIndex::open(&index_path).ok().and_then(|prev| {
-                    let prev_root = Path::new(std::ffi::OsStr::from_bytes(prev.root_path_bytes()));
+                    let prev_root = PathBuf::from(bytes_to_os_string(prev.root_path_bytes()));
                     if prev_root == canonical_root {
                         Some(prev.header().node_count)
                     } else {
@@ -967,7 +967,7 @@ fn run() -> Result<(), String> {
             if let Some(t) = threads {
                 opts.threads = t.max(1);
             }
-            let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+            let canonical_root = canonicalize_clean(&root);
             let index_path = match explicit_index {
                 Some(p) => p,
                 None => resolve_index_for_query(None, Some(&canonical_root), false)
@@ -1011,7 +1011,6 @@ fn run() -> Result<(), String> {
             no_skip_virtual,
             background,
         } => {
-            use std::ffi::OsStr;
             use std::io::Read;
 
             if background {
@@ -1042,7 +1041,7 @@ fn run() -> Result<(), String> {
                     continue;
                 }
                 let rescan_subtree = rec[0] == b'R';
-                let path = PathBuf::from(OsStr::from_bytes(&rec[1..]));
+                let path = PathBuf::from(bytes_to_os_string(&rec[1..]));
                 events.push(DirtyEvent {
                     path,
                     rescan_subtree,
@@ -1079,7 +1078,7 @@ fn run() -> Result<(), String> {
             // Background watcher defaults to 2 Efficiency-core / low-priority threads so it
             // never saturates P-cores during FSEvents rescans or subtree grafts.
             opts.threads = threads.map(|t| t.max(1)).unwrap_or(2);
-            let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+            let canonical_root = canonicalize_clean(&root);
             let index_path = match explicit_index {
                 Some(p) => p,
                 None => match plan_disk_scan(&canonical_root) {
@@ -2069,9 +2068,7 @@ fn run() -> Result<(), String> {
             } => {
                 let target_root = match root {
                     Some(p) => p,
-                    None => std::env::var_os("HOME")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("/")),
+                    None => home_dir().unwrap_or_else(|| PathBuf::from(".")),
                 };
                 let msg = install_service(
                     &target_root,
@@ -2103,7 +2100,7 @@ fn run() -> Result<(), String> {
             }
             let tmp = std::env::temp_dir().join(format!("dq-bench-{}.dqi", std::process::id()));
             let t0 = Instant::now();
-            let cursor = current_journal_cursor();
+            let cursor = current_journal_cursor_for(&root);
             let scan = scan_tree(&root, &opts).map_err(|e| format!("scan failed: {e}"))?;
             let t_build = Instant::now();
             let summary = build_and_write_index(&scan, &tmp, cursor)

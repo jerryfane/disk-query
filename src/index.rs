@@ -1,9 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::slice;
 
@@ -16,6 +14,19 @@ use crate::format::{
     NodeRecord, FLAG_KIND_MASK, HEADER_FLAG_NUL_DELIM_NAMES, KIND_DIR, KIND_FILE, KIND_SYMLINK,
     MAGIC, NO_NODE, VERSION,
 };
+use crate::platform::{bytes_to_os_string, canonicalize_clean, os_str_bytes};
+
+#[inline]
+fn names_match(a: &[u8], b: &[u8]) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
 
 /// Unified live view of any node (whether from the immutable base `.dqi` or the `.delta` overlay).
 #[derive(Debug, Clone, Copy)]
@@ -166,7 +177,7 @@ impl MmapIndex {
 
     #[inline]
     pub fn root_path(&self) -> PathBuf {
-        PathBuf::from(OsStr::from_bytes(self.root_path_bytes()))
+        PathBuf::from(bytes_to_os_string(self.root_path_bytes()))
     }
 
     #[inline]
@@ -390,7 +401,7 @@ impl MmapIndex {
         }
         let mut path = self.root_path();
         for part in parts.into_iter().rev() {
-            path.push(OsStr::from_bytes(part));
+            path.push(bytes_to_os_string(part));
         }
         path
     }
@@ -401,18 +412,19 @@ impl MmapIndex {
             return Some(NodeRef::Base(0));
         } else if let Ok(stripped) = query.strip_prefix(&root) {
             stripped
-        } else if let Ok(canon) = query.canonicalize() {
+        } else {
+            let canon = canonicalize_clean(query);
             if canon == root {
                 return Some(NodeRef::Base(0));
             }
             if let Ok(stripped) = canon.strip_prefix(&root) {
                 return self.walk_components(stripped);
             }
-            return None;
-        } else if !query.is_absolute() {
-            query
-        } else {
-            return None;
+            if !query.is_absolute() {
+                query
+            } else {
+                return None;
+            }
         };
         self.walk_components(rel)
     }
@@ -435,7 +447,8 @@ impl MmapIndex {
                     }
                 },
                 Component::Normal(seg) => {
-                    let target = seg.as_bytes();
+                    let target_cow = os_str_bytes(seg);
+                    let target = target_cow.as_ref();
                     let found = match cur {
                         NodeRef::Base(id) => {
                             let patch = self.overlay.as_ref().and_then(|o| o.dir_patches.get(&id));
@@ -444,10 +457,13 @@ impl MmapIndex {
                                     .iter()
                                     .copied()
                                     .find(|&oid| {
-                                        self.overlay.as_ref().unwrap().overlay_nodes[oid as usize]
-                                            .name
-                                            .as_slice()
-                                            == target
+                                        names_match(
+                                            self.overlay.as_ref().unwrap().overlay_nodes
+                                                [oid as usize]
+                                                .name
+                                                .as_slice(),
+                                            target,
+                                        )
                                     })
                                     .map(NodeRef::Overlay)
                             });
@@ -459,7 +475,7 @@ impl MmapIndex {
                                         let removed = patch
                                             .map(|p| p.removed_base.contains(&cid))
                                             .unwrap_or(false);
-                                        !removed && self.base_name_bytes(cid) == target
+                                        !removed && names_match(self.base_name_bytes(cid), target)
                                     })
                                     .map(NodeRef::Base)
                             }
@@ -469,7 +485,7 @@ impl MmapIndex {
                             .children
                             .iter()
                             .copied()
-                            .find(|&cid| self.name_bytes(cid) == target),
+                            .find(|&cid| names_match(self.name_bytes(cid), target)),
                     };
                     cur = found?;
                 }

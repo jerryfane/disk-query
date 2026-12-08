@@ -127,7 +127,7 @@ fn dqi2_scan_delta_overlay_queries_and_compaction() {
     drop(idx3);
 
     // Verify isolated `_apply-events` subprocess protocol used by `dq watch`
-    use std::os::unix::ffi::OsStrExt;
+    use dq::platform::path_bytes;
     use std::process::{Command, Stdio};
     write_bytes(root.join("beta/subproc_added.bin"), 10_000);
     let bin = env!("CARGO_BIN_EXE_dq");
@@ -140,7 +140,7 @@ fn dqi2_scan_delta_overlay_queries_and_compaction() {
     {
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(&[b'D']).unwrap();
-        stdin.write_all(root.join("beta").as_os_str().as_bytes()).unwrap();
+        stdin.write_all(path_bytes(&root.join("beta")).as_ref()).unwrap();
         stdin.write_all(&[0u8]).unwrap();
     }
     let out = child.wait_with_output().unwrap();

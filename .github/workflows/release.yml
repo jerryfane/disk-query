@@ -19,15 +19,25 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             os: macos-15
+            ext: tar.gz
           - target: x86_64-apple-darwin
             os: macos-15
+            ext: tar.gz
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
+            ext: tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04
+            ext: tar.gz
             cross_apt: gcc-aarch64-linux-gnu libc6-dev-arm64-cross
             linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
             linker_bin: aarch64-linux-gnu-gcc
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: zip
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            ext: zip
 
     steps:
       - uses: actions/checkout@v4
@@ -39,16 +49,19 @@ jobs:
           sudo apt-get install -y --no-install-recommends ${{ matrix.cross_apt }}
 
       - name: Install Rust toolchain
+        shell: bash
         run: |
           rustup update stable --no-self-update
           rustup default stable
           rustup target add ${{ matrix.target }}
 
       - name: Run tests (native targets)
-        if: matrix.cross_apt == '' && (matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-unknown-linux-gnu')
+        if: matrix.cross_apt == '' && (matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-pc-windows-msvc')
+        shell: bash
         run: cargo test --locked
 
       - name: Build release binary
+        shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
@@ -57,18 +70,28 @@ jobs:
           fi
           cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package tarball
+      - name: Package archive (Unix)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/dq" dist/dq
           chmod 755 dist/dq
           tar -C dist -czf "dq-${{ matrix.target }}.tar.gz" dq
 
+      - name: Package archive (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/dq.exe" dist/dq.exe
+          Compress-Archive -Path dist/dq.exe -DestinationPath "dq-${{ matrix.target }}.zip" -Force
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: dq-${{ matrix.target }}
-          path: dq-${{ matrix.target }}.tar.gz
+          path: dq-${{ matrix.target }}.${{ matrix.ext }}
 
   publish:
     name: Publish GitHub Release
@@ -85,7 +108,7 @@ jobs:
       - name: Generate SHA256 checksums
         working-directory: artifacts
         run: |
-          sha256sum dq-*.tar.gz > checksums.txt
+          sha256sum dq-*.tar.gz dq-*.zip > checksums.txt
           cat checksums.txt
 
       - name: Create or update GitHub Release
@@ -94,9 +117,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" artifacts/dq-*.tar.gz artifacts/checksums.txt --clobber --repo "${{ github.repository }}"
+            gh release upload "$TAG" artifacts/dq-*.tar.gz artifacts/dq-*.zip artifacts/checksums.txt --clobber --repo "${{ github.repository }}"
           else
-            gh release create "$TAG" artifacts/dq-*.tar.gz artifacts/checksums.txt \
+            gh release create "$TAG" artifacts/dq-*.tar.gz artifacts/dq-*.zip artifacts/checksums.txt \
               --repo "${{ github.repository }}" \
               --title "dq $TAG" \
               --generate-notes

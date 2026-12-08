@@ -5,7 +5,7 @@ Fast full-disk & Git file tree indexer with instant queries, fuzzy search, conte
 ## Features
 
 - **Fast full-disk & Git scanning**
-  - Scans millions of files across macOS and Linux in seconds with a live progress display and saves a persistent index so follow-up queries run in milliseconds.
+  - Scans millions of files across **macOS** (`getattrlistbulk` + `openat`), **Linux** (`io_uring` + `getdents64` + `statx`), and **Windows** (direct raw **NTFS `$MFT`** reader when elevated for WizTree-class speed + parallel `NtQueryDirectoryFile` / `NtCreateFile` for non-admin & subdirectory scans) in seconds, saving a persistent mmap index for sub-millisecond queries.
   - **Smart non-overlapping indexes:** scanning a subfolder inside an already-indexed tree surgically refreshes just that folder in place (never overwriting your full-disk scan); scanning a broader parent cleanly replaces narrower indexes; external drives and `--git` repo scans stay isolated, and queries automatically pick the right index.
   - **Git-aware mode (`dq scan --git`):** indexes repositories directly from Git metadata while respecting `.gitignore` rules (including nested `.gitignore` files), with `--tracked-only` for millisecond repo snapshots.
   - **Private & macOS TCC folders excluded by default:** skips sensitive directories (`.ssh`, `.gnupg`, `.aws`, `.kube`, `Keychains`, `1Password`, `Bitwarden`, `Messages`, `Mail`, `Cookies`) and macOS TCC-protected folders (`~/Desktop`, `~/Documents`, `~/Downloads`, `~/Music`, `~/Pictures`, `~/Movies`, `~/Library/{Calendars,Contacts,Reminders,Safari,...}`) before entering them so private filenames never enter the index and background watchers never trigger macOS permission popups (explicit `dq scan ~/Downloads` still works, or opt in globally with `--include-private`; also loads `~/.config/dq/ignore`).
@@ -25,13 +25,19 @@ Fast full-disk & Git file tree indexer with instant queries, fuzzy search, conte
 
 ## Install
 
-### Quick install (macOS & Linux — no Rust required)
+### Quick install (no Rust required)
 
+**macOS & Linux:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/revofusion/disk-query/main/install.sh | sh
 ```
 
-Installs a prebuilt `dq` binary to `~/.local/bin/dq` (override with `DQ_INSTALL_DIR=/usr/local/bin` or pin a release with `DQ_VERSION=v0.1.0`).
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/revofusion/disk-query/main/install.ps1 | iex
+```
+
+Installs a prebuilt `dq` binary to `~/.local/bin/dq` on macOS/Linux (`%LOCALAPPDATA%\dq\bin\dq.exe` on Windows; override with `DQ_INSTALL_DIR` or pin a release with `DQ_VERSION`).
 
 ### With Cargo
 

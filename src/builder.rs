@@ -1,9 +1,10 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::platform::path_bytes;
 
 use crate::format::{
     align_up_64, delta_path_for, fmask_path_for, meta_path_for, DirRecord, FileHeader, MetaRecord,
@@ -371,7 +372,8 @@ pub fn build_and_write_index(
     drop(sub_files);
     drop(sub_dirs);
 
-    let root_bytes = scan.root_path.as_os_str().as_bytes();
+    let root_bytes_cow = path_bytes(&scan.root_path);
+    let root_bytes = root_bytes_cow.as_ref();
     let mut header_flags = HEADER_FLAG_NUL_DELIM_NAMES | HEADER_FLAG_FMASK_V2;
     if scan.has_multilink {
         header_flags |= HEADER_FLAG_HAS_MULTILINK;

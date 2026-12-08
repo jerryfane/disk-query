@@ -1,7 +1,10 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(windows))]
+use std::path::PathBuf;
 use std::process::Command;
 
+use crate::platform::canonicalize_clean;
 use crate::store::{cache_dir, index_filename_for_root, plan_disk_scan, ScanPlan};
 
 #[cfg(target_os = "macos")]
@@ -72,9 +75,7 @@ pub fn install_service(
     interval_secs: u64,
     zfs_dataset: Option<&str>,
 ) -> Result<String, String> {
-    let canonical_root = root
-        .canonicalize()
-        .map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
+    let canonical_root = canonicalize_clean(root);
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate dq binary: {e}"))?;
 
     let index_path = match explicit_index {
@@ -290,10 +291,48 @@ fn install_service_for_exact(
         ))
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        let _ = zfs_dataset;
+        let task_name = format!("dq-watch-{}", service_key_for_root(canonical_root));
+        let cmd_str = format!(
+            "\"{}\" -i \"{}\" watch \"{}\" --interval {}",
+            exe.display(),
+            index_path.display(),
+            canonical_root.display(),
+            interval_secs.max(5),
+        );
+        let out = Command::new("schtasks")
+            .args([
+                "/Create",
+                "/F",
+                "/SC",
+                "ONLOGON",
+                "/TN",
+                &task_name,
+                "/TR",
+                &cmd_str,
+            ])
+            .output()
+            .map_err(|e| format!("schtasks /Create failed: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("schtasks /Create failed: {}", err.trim()));
+        }
+        let _ = Command::new("schtasks")
+            .args(["/Run", "/TN", &task_name])
+            .output();
+        Ok(format!(
+            "installed & running (Scheduled Task {} watching {})",
+            task_name,
+            canonical_root.display()
+        ))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (canonical_root, index_path, exe, interval_secs, zfs_dataset);
-        Err("dq service is only supported on macOS (launchd) and Linux (systemd)".into())
+        Err("dq service is only supported on macOS, Linux, and Windows".into())
     }
 }
 
@@ -327,12 +366,22 @@ pub fn uninstall_watcher_for_root(canonical_root: &Path) {
                 .output();
         }
     }
+    #[cfg(windows)]
+    {
+        let task_name = format!("dq-watch-{}", service_key_for_root(canonical_root));
+        let _ = Command::new("schtasks")
+            .args(["/End", "/TN", &task_name])
+            .output();
+        let _ = Command::new("schtasks")
+            .args(["/Delete", "/F", "/TN", &task_name])
+            .output();
+    }
 }
 
 /// Stop and uninstall all background `dq watch` services (or a specific root if provided).
 pub fn uninstall_service(root: Option<&Path>) -> Result<String, String> {
     if let Some(r) = root {
-        let canonical = r.canonicalize().unwrap_or_else(|_| r.to_path_buf());
+        let canonical = canonicalize_clean(r);
         uninstall_watcher_for_root(&canonical);
         return Ok(format!("Stopped and removed dq watcher for {}", canonical.display()));
     }
@@ -404,9 +453,41 @@ pub fn uninstall_service(root: Option<&Path>) -> Result<String, String> {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
     {
-        Err("dq service is only supported on macOS and Linux".into())
+        let out = Command::new("schtasks")
+            .args(["/Query", "/FO", "CSV", "/NH"])
+            .output()
+            .map_err(|e| format!("schtasks /Query failed: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut removed = Vec::new();
+        for row in text.lines() {
+            let cols: Vec<&str> = row.split(',').map(|c| c.trim_matches('"')).collect();
+            if let Some(name) = cols.first() {
+                let clean = name.trim_start_matches('\\');
+                if clean.starts_with("dq-watch-") {
+                    let _ = Command::new("schtasks").args(["/End", "/TN", clean]).output();
+                    let _ = Command::new("schtasks")
+                        .args(["/Delete", "/F", "/TN", clean])
+                        .output();
+                    removed.push(clean.to_string());
+                }
+            }
+        }
+        if removed.is_empty() {
+            Ok("No dq Scheduled Tasks installed.".into())
+        } else {
+            Ok(format!(
+                "Stopped and removed {} dq Scheduled Task(s): {}",
+                removed.len(),
+                removed.join(", ")
+            ))
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        Err("dq service is only supported on macOS, Linux, and Windows".into())
     }
 }
 
@@ -489,8 +570,34 @@ pub fn service_status() -> Result<String, String> {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
     {
-        Err("dq service is only supported on macOS and Linux".into())
+        let out = Command::new("schtasks")
+            .args(["/Query", "/FO", "CSV", "/NH"])
+            .output()
+            .map_err(|e| format!("schtasks /Query failed: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut lines = Vec::new();
+        for row in text.lines() {
+            let cols: Vec<&str> = row.split(',').map(|c| c.trim_matches('"')).collect();
+            if let Some(name) = cols.first() {
+                let clean = name.trim_start_matches('\\');
+                if clean.starts_with("dq-watch-") {
+                    let state = cols.get(2).copied().unwrap_or("unknown");
+                    lines.push(format!("  {clean}: {state}"));
+                }
+            }
+        }
+        if lines.is_empty() {
+            Ok("No dq watchers installed (run `dq scan C:\\` to scan and auto-start watching).".into())
+        } else {
+            lines.sort();
+            Ok(format!("Active dq Scheduled Tasks:\n{}", lines.join("\n")))
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        Err("dq service is only supported on macOS, Linux, and Windows".into())
     }
 }

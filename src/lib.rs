@@ -5,6 +5,7 @@ pub mod format;
 pub mod fuzzy;
 pub mod git;
 pub mod index;
+pub mod platform;
 pub mod scanner;
 pub mod service;
 pub mod store;

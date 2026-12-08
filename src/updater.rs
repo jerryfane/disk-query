@@ -1,7 +1,5 @@
-use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::slice;
@@ -18,6 +16,7 @@ use crate::format::{
 };
 use crate::fuzzy::char_mask_v2;
 use crate::index::{apply_signed_u32, apply_signed_u64, MmapIndex};
+use crate::platform::{bytes_to_os_string, canonicalize_clean, os_str_bytes, path_bytes};
 use crate::scanner::{
     is_macos_tcc_dir, is_private_dir_name, is_private_or_tcc_under_root, read_dir_entries,
     scan_tree, unpack_ref, ScanOptions, ROOT_REF,
@@ -102,12 +101,9 @@ pub fn apply_delta_update_with_mode(
     for ev in events {
         let mut p = ev.path.clone();
         if !p.starts_with(&root_path) {
-            if let Ok(c) = p.canonicalize() {
-                if c.starts_with(&root_path) {
-                    p = c;
-                } else {
-                    continue;
-                }
+            let c = canonicalize_clean(&p);
+            if c.starts_with(&root_path) {
+                p = c;
             } else {
                 continue;
             }
@@ -306,7 +302,8 @@ pub fn apply_delta_update_with_mode(
         let mut modified_or_new_entries: Vec<(Option<NodeRef>, crate::scanner::DirEntryMeta)> =
             Vec::new();
 
-        let dir_path_bytes = dir_path.as_os_str().as_bytes();
+        let dir_path_bytes_cow = path_bytes(&dir_path);
+        let dir_path_bytes = dir_path_bytes_cow.as_ref();
         for entry in live_entries {
             if opts.one_file_system && entry.dev != 0 && entry.dev != root_dev {
                 continue;
@@ -414,7 +411,7 @@ pub fn apply_delta_update_with_mode(
                     stats.entries_removed += 1;
 
                     if entry.kind == KIND_DIR {
-                        let child_path = dir_path.join(OsStr::from_bytes(&entry.name));
+                        let child_path = dir_path.join(bytes_to_os_string(&entry.name));
                         if let Ok((new_ref, na, ns, nf, nd, added)) =
                             graft_overlay_subtree(&mut delta, dir_ref, &child_path, opts)
                         {
@@ -454,7 +451,7 @@ pub fn apply_delta_update_with_mode(
                     }
                 }
             } else if entry.kind == KIND_DIR {
-                let child_path = dir_path.join(OsStr::from_bytes(&entry.name));
+                let child_path = dir_path.join(bytes_to_os_string(&entry.name));
                 if let Ok((new_ref, na, ns, nf, nd, added)) =
                     graft_overlay_subtree(&mut delta, dir_ref, &child_path, opts)
                 {
@@ -595,7 +592,7 @@ pub(crate) fn run_delta_subprocess(
         for ev in events {
             let flag = if ev.rescan_subtree { b'R' } else { b'D' };
             w.write_all(&[flag])?;
-            w.write_all(ev.path.as_os_str().as_bytes())?;
+            w.write_all(path_bytes(&ev.path).as_ref())?;
             w.write_all(&[0u8])?;
         }
         w.flush()?;
@@ -996,7 +993,8 @@ fn lookup_live_dir(idx: &MmapIndex, delta: &DeltaOverlay, dir_path: &Path) -> Op
         match comp {
             Component::CurDir | Component::RootDir => continue,
             Component::Normal(seg) => {
-                let target = seg.as_bytes();
+                let target_cow = os_str_bytes(seg);
+                let target = target_cow.as_ref();
                 let found = match cur {
                     NodeRef::Base(id) => {
                         let patch = delta.dir_patches.get(&id);
