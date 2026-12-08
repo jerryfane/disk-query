@@ -1328,6 +1328,185 @@ impl App {
                 self.close_top_overlay();
                 matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q'))
             }
+            Overlay::ContextMenu { .. } => self.handle_context_menu_key(key),
+        }
+    }
+
+    fn handle_context_menu_key(&mut self, key: &KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => {
+                self.close_top_overlay();
+                true
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(Overlay::ContextMenu { entries, selected, .. }) = self.overlays.last_mut() {
+                    let n = entries.len();
+                    if n > 0 {
+                        for step in 1..=n {
+                            let cand = (*selected + n - step) % n;
+                            if entries[cand].0.enabled {
+                                *selected = cand;
+                                break;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(Overlay::ContextMenu { entries, selected, .. }) = self.overlays.last_mut() {
+                    let n = entries.len();
+                    if n > 0 {
+                        for step in 1..=n {
+                            let cand = (*selected + step) % n;
+                            if entries[cand].0.enabled {
+                                *selected = cand;
+                                break;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let idx = match self.overlays.last() {
+                    Some(Overlay::ContextMenu { selected, .. }) => Some(*selected),
+                    _ => None,
+                };
+                if let Some(i) = idx {
+                    self.execute_context_menu_item(i);
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    pub(crate) fn open_context_menu(
+        &mut self,
+        x: u16,
+        y: u16,
+        entries: Vec<(ContextMenuItem, ContextMenuAction)>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let selected = entries.iter().position(|(item, _)| item.enabled).unwrap_or(0);
+        self.overlays.push(Overlay::ContextMenu { x, y, entries, selected });
+    }
+
+    pub(crate) fn execute_context_menu_item(&mut self, idx: usize) {
+        let action = match self.overlays.last() {
+            Some(Overlay::ContextMenu { entries, .. }) => match entries.get(idx) {
+                Some((item, act)) if item.enabled => Some(act.clone()),
+                _ => return,
+            },
+            _ => return,
+        };
+        let Some(act) = action else { return };
+        self.close_top_overlay();
+        match act {
+            ContextMenuAction::NewFileIn(dir) => {
+                self.push_prompt(PromptKind::NewFile(dir), "New file", "", "path/to/file.rs");
+            }
+            ContextMenuAction::NewFolderIn(dir) => {
+                self.push_prompt(PromptKind::NewFolder(dir), "New folder", "", "folder-name");
+            }
+            ContextMenuAction::OpenWorkspaceRoot(dir) => {
+                if self.is_remote() {
+                    let sid = self.servers.active_id.clone();
+                    self.connect_server_at(&sid, Some(dir));
+                } else {
+                    self.switch_workspace(&dir, false);
+                    self.sidebar_visible = true;
+                    self.sidebar_view = SidebarView::Files;
+                    self.focus = Focus::Tree;
+                }
+            }
+            ContextMenuAction::OpenFile { path, preview } => {
+                self.preview = None;
+                self.open_file(&path, preview);
+                self.focus = Focus::Editor;
+            }
+            ContextMenuAction::CopyPath(path) => {
+                let s = path.to_string_lossy().into_owned();
+                self.copy_text(&s);
+                self.say("Copied path");
+            }
+            ContextMenuAction::CopyRelativePath(path) => {
+                let rel = path
+                    .strip_prefix(&self.root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+                self.copy_text(&rel);
+                self.say("Copied relative path");
+            }
+            ContextMenuAction::TreeCut(path) => {
+                self.tree.clip = vec![path];
+                self.tree.clip_cut = true;
+                self.say("Cut 1 item — press p to move");
+            }
+            ContextMenuAction::TreeCopy(path) => {
+                self.tree.clip = vec![path];
+                self.tree.clip_cut = false;
+                self.say("Copied 1 item — press p to paste");
+            }
+            ContextMenuAction::TreePaste(dir) => {
+                if let Some(i) = self.tree.rows.iter().position(|n| n.path == dir) {
+                    self.tree.cursor = i;
+                }
+                self.tree_paste();
+            }
+            ContextMenuAction::RenamePath(path) => {
+                let name = basename(&path);
+                self.push_prompt(PromptKind::Rename(path), "Rename", &name, "New name");
+            }
+            ContextMenuAction::DeletePath(path) => {
+                let msg = format!("Delete \"{}\" permanently?", basename(&path));
+                self.push_confirm(ConfirmKind::Delete(vec![path]), "Delete", &msg, "delete", true);
+            }
+            ContextMenuAction::TabClose(id) => {
+                self.close_tab(&id, false);
+            }
+            ContextMenuAction::TabCloseOthers(id) => {
+                let others: Vec<TabId> = self.tabs.iter().filter(|t| *t != &id).cloned().collect();
+                if others.is_empty() {
+                    self.say("No other tabs");
+                } else {
+                    self.close_tabs(others, "Closed other tabs");
+                }
+            }
+            ContextMenuAction::EditorCopy => {
+                if let Some(sel) = self.active_buffer().and_then(|b| b.doc.selected_text())
+                    && !sel.is_empty()
+                {
+                    self.copy_text(&sel);
+                    self.say("Copied");
+                }
+            }
+            ContextMenuAction::EditorCut => {
+                if let Some(sel) = self.active_buffer().and_then(|b| b.doc.selected_text())
+                    && !sel.is_empty()
+                {
+                    self.copy_text(&sel);
+                    self.apply_editor_cmd(EditCommand::Backspace);
+                } else if let Some(line) = self.active_buffer().map(|b| {
+                    let l = b.doc.cursor().line;
+                    format!("{}\n", b.doc.line(l))
+                }) {
+                    self.copy_text(&line);
+                    self.apply_editor_cmd(EditCommand::DeleteLines);
+                }
+            }
+            ContextMenuAction::EditorPaste => {
+                if let Some(text) = core::clipboard::paste() {
+                    let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+                    self.apply_editor_cmd(EditCommand::InsertText(norm));
+                }
+            }
+            ContextMenuAction::EditorFindInFile => {
+                self.dispatch(Action::FindFile);
+            }
         }
     }
 

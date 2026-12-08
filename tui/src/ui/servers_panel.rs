@@ -77,7 +77,7 @@ pub(crate) fn render(
     if items.is_empty() {
         cx.hits.viewports.sidebar_list = max_h;
         let msg = cut_cow("no servers", usize::from(list_area.width.saturating_sub(2)));
-        put(buf, list_area.x + 2, list_area.y, &msg, st(c.faint, c.sidebar_bg), list_area.right());
+        put(buf, list_area.x.saturating_add(1).min(list_area.right()), list_area.y, &msg, st(c.faint, c.sidebar_bg), list_area.right());
     } else {
         let cur = selected.min(items.len() - 1);
         let mut start = scroll.min(cur);
@@ -126,7 +126,6 @@ pub(crate) fn render(
                     let accent = host_accent(row, &c);
                     let bar = if row.active { glyphs::ACTIVE_TAB } else { " " };
                     let mut x = put(buf, list_area.x, y, bar, st(accent, bg), list_area.right());
-                    x = put(buf, x, y, " ", st(c.text, bg), list_area.right());
 
                     let (dot, dot_col) = host_status_dot(&row.status, &c);
                     x = put(buf, x, y, dot, st(dot_col, bg), list_area.right());
@@ -168,7 +167,7 @@ pub(crate) fn render(
                         if row.active {
                             put(buf, list_area.x, y2, glyphs::ACTIVE_TAB, st(accent, bg), list_area.right());
                         }
-                        let x2 = list_area.x.saturating_add(4).min(list_area.right());
+                        let x2 = list_area.x.saturating_add(3).min(list_area.right());
                         let r2 = list_area.right().saturating_sub(1).max(x2);
                         let room2 = usize::from(r2.saturating_sub(x2));
                         if room2 > 0 {
@@ -205,7 +204,7 @@ pub(crate) fn render(
                     };
                     fill(buf, row_rect, bg);
 
-                    let mut x = list_area.x.saturating_add(2).min(list_area.right());
+                    let mut x = list_area.x.saturating_add(1).min(list_area.right());
                     x = put(buf, x, y, "│ ", st(c.border, bg), list_area.right());
                     let dot_col = if container.running() { c.git_added } else { c.faint };
                     x = put(buf, x, y, "• ", st(dot_col, bg), list_area.right());
@@ -271,6 +270,6 @@ pub(crate) fn render(
             "Enter · →/← · r"
         };
         let hint = cut_cow(raw, room);
-        put(buf, area.x + 1, fy, &hint, st(c.faint, c.sidebar_bg), area.right());
+        put(buf, area.x.saturating_add(1).min(area.right()), fy, &hint, st(c.faint, c.sidebar_bg), area.right().saturating_sub(1));
     }
 }

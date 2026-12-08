@@ -380,6 +380,27 @@ pub(crate) struct ProblemsUi {
     pub scroll: usize,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum ContextMenuAction {
+    NewFileIn(PathBuf),
+    NewFolderIn(PathBuf),
+    OpenWorkspaceRoot(PathBuf),
+    OpenFile { path: PathBuf, preview: bool },
+    CopyPath(PathBuf),
+    CopyRelativePath(PathBuf),
+    TreeCut(PathBuf),
+    TreeCopy(PathBuf),
+    TreePaste(PathBuf),
+    RenamePath(PathBuf),
+    DeletePath(PathBuf),
+    TabClose(TabId),
+    TabCloseOthers(TabId),
+    EditorCopy,
+    EditorCut,
+    EditorPaste,
+    EditorFindInFile,
+}
+
 pub(crate) enum Overlay {
     Prompt(Prompt),
     Confirm(Confirm),
@@ -390,6 +411,12 @@ pub(crate) enum Overlay {
     Help { scroll: usize },
     Completion { items: Vec<CompletionItem>, selected: usize },
     Hover { title: String, lines: Vec<String> },
+    ContextMenu {
+        x: u16,
+        y: u16,
+        entries: Vec<(ContextMenuItem, ContextMenuAction)>,
+        selected: usize,
+    },
 }
 
 /// Loaded quick-look preview content (loaded once when `PreviewTarget.path` changes).

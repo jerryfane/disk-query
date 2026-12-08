@@ -255,6 +255,11 @@ fn smoke_welcome_both_sizes_both_themes() {
             assert!(has(&buf, "1.40.1"));
             assert!(has(&buf, "420 LoC"));
             assert!(!has(&buf, "Ln 22"));
+            // Bottom-right status bar omits filetype/language label (`ts`).
+            let status_row = row(&buf, h - 1);
+            assert!(!status_row.contains(" ts "));
+            assert!(status_row.contains("420 LoC"));
+            assert!(status_row.contains("Search"));
 
             let mut big = s;
             big.status.line_count = Some(12_345);
@@ -434,15 +439,15 @@ fn overlays_prompt_confirm_choice_and_scrim() {
             assert!(has(&buf, "New file"));
             assert!(has(&buf, "foo.rs"));
             assert!(has(&buf, "name taken"));
-            // Top-left corner (0, 0) outside modal is darkened by 45% black scrim.
+            // Bottom-left status cell (0, h - 1) outside modal is darkened by 45% black scrim.
             let expected_scrim = blend(c.bar_bg, Color::Rgb(0, 0, 0), 0.45);
-            assert_eq!(buf[(0, 0)].bg, expected_scrim);
-            assert_eq!(hits.hit(0, 0).map(|r| &r.target), Some(&HitTarget::OverlayBackdrop));
+            assert_eq!(buf[(0, h - 1)].bg, expected_scrim);
+            assert_eq!(hits.hit(0, h - 1).map(|r| &r.target), Some(&HitTarget::OverlayBackdrop));
 
             // Transparent theme skips scrim.
             s.theme = theme(dark, true);
             let (tbuf, _) = render(&s, w, h);
-            assert_eq!(tbuf[(0, 0)].bg, Color::Reset);
+            assert_eq!(tbuf[(0, h - 1)].bg, Color::Reset);
 
             // 2. Confirm (danger) + button hit targets.
             let mut s = base_state(dark);
@@ -548,9 +553,9 @@ fn overlays_list_search_problems_help_keypeek_completion_hover() {
             assert!(has(&buf, "2 of 5"));
             assert!(has(&buf, "Aa"));
             assert!(has(&buf, ".*"));
-            // No scrim at (0, 0) and backdrop does NOT swallow clicks!
-            assert_eq!(buf[(0, 0)].bg, c.bar_bg);
-            assert_ne!(hits.hit(0, 0).map(|r| &r.target), Some(&HitTarget::OverlayBackdrop));
+            // No scrim at (0, h - 1) and backdrop does NOT swallow clicks!
+            assert_eq!(buf[(0, h - 1)].bg, c.bar_bg);
+            assert_ne!(hits.hit(0, h - 1).map(|r| &r.target), Some(&HitTarget::OverlayBackdrop));
 
             // 5b. Project Search: centered with scrim, grouped results & preview.
             let mut s = base_state(dark);
@@ -680,7 +685,7 @@ fn overlays_list_search_problems_help_keypeek_completion_hover() {
             let (buf, _) = render(&s, w, h);
             assert!(has(&buf, "Keys · editor"));
             assert!(has(&buf, "Ctrl+S"));
-            assert_eq!(buf[(0, 0)].bg, c.bar_bg); // no scrim
+            assert_eq!(buf[(0, h - 1)].bg, c.bar_bg); // no scrim
 
             // 9. Completion popup anchored at editor caret.
             let mut s = base_state(dark);
@@ -960,8 +965,9 @@ fn servers_panel_file_tree_sizes_sort_and_remote_chrome() {
             assert!(has(&buf, "◉ pv1"));
             assert!(has(&buf, "pv1 › srv"));
 
-            // Active pv1 left bar uses pv1 identity gold (#d9a13b) and card hits ServerRow(1).
-            let (px, py) = find(&buf, "▎ ● pv1").unwrap();
+            // Active pv1 left bar uses pv1 identity gold (#d9a13b), dot at x=1, and card hits ServerRow(1).
+            let (px, py) = find(&buf, "▎● pv1").unwrap();
+            assert_eq!(px, 0);
             assert_eq!(buf[(px, py)].fg, Color::Rgb(0xd9, 0xa1, 0x3b));
             assert_eq!(hits.hit(px, py).map(|r| &r.target), Some(&HitTarget::ServerRow(1)));
 
@@ -969,8 +975,9 @@ fn servers_panel_file_tree_sizes_sort_and_remote_chrome() {
             let (cx, cy) = find(&buf, "▾ 2").unwrap();
             assert_eq!(hits.hit(cx, cy).map(|r| &r.target), Some(&HitTarget::ServerToggleExpand(1)));
 
-            // Nested running container row hits ServerRow(2) and has green `•`.
+            // Nested running container row aligns at x=1, hits ServerRow(2), and has green `•`.
             let (gx, gy) = find(&buf, "│ • go").unwrap();
+            assert_eq!(gx, 1);
             assert_eq!(hits.hit(gx, gy).map(|r| &r.target), Some(&HitTarget::ServerRow(2)));
             assert_eq!(buf[(gx + 2, gy)].fg, c.git_added);
 
@@ -1032,16 +1039,20 @@ fn servers_panel_file_tree_sizes_sort_and_remote_chrome() {
             assert_eq!(nsy, h - 1);
             assert_eq!(fhits.hit(nsx, nsy).map(|r| &r.target), Some(&HitTarget::StatusSearch));
 
-            // VS Code Nerd folder & file icons rendered (no accordion `▸`/`▾`).
-            assert!(has(&fbuf, "\u{f07c} src"));
+            // VS Code Nerd folder & file icons rendered with 1-cell icon + 1 space
+            // (no accordion `▸`/`▾`), and unified left margin `x = 1` across tabs/header/root/tree.
+            assert_eq!(find(&fbuf, "Files").unwrap().0, 1);
+            assert_eq!(find(&fbuf, "EXPLORER").unwrap().0, 1);
+            assert_eq!(find(&fbuf, "TAMERY").unwrap().0, 1);
+            assert_eq!(find(&fbuf, "\u{f07c} src").unwrap().0, 1);
+            assert_eq!(find(&fbuf, "\u{f462} .env").unwrap().0, 1);
             assert!(has(&fbuf, "\u{f07b} components"));
             assert!(has(&fbuf, "\u{e628} fetching.ts"));
-            assert!(has(&fbuf, "\u{f462} .env"));
             assert!(has(&fbuf, "\u{e73e} README.md"));
             assert!(!has(&fbuf, "▸ components"));
             assert!(!has(&fbuf, "▾ src"));
 
-            // Name mode: `Size` button clickable -> TreeSortToggle; shows `M`, hides sizes.
+            // Name mode: `Size` button clickable -> TreeSortToggle; shows `M` at right margin (col 28), hides sizes.
             let (bx, by) = find(&fbuf, "Size").unwrap();
             assert_eq!(by, 1); // Explorer header row
             assert_eq!(fhits.hit(bx, by).map(|r| &r.target), Some(&HitTarget::TreeSortToggle));
@@ -1051,7 +1062,8 @@ fn servers_panel_file_tree_sizes_sort_and_remote_chrome() {
             let (_, src_y) = find(&fbuf, "\u{f07c} src").unwrap();
             assert_eq!(fbuf[(28, src_y)].symbol(), "M");
 
-            // Size mode (`TreeSort::SizeDesc`): `↓Size` bold accent + sizes REPLACE git marks (`M`).
+            // Size mode (`TreeSort::SizeDesc`): `↓Size` bold accent + sizes REPLACE git marks (`M`),
+            // right-aligned to the exact same right margin (col 28).
             ft.sort = TreeSort::SizeDesc;
             ft.show_sizes = true;
             fs_state.sidebar.body = SidebarBody::Files(ft);
@@ -1065,8 +1077,9 @@ fn servers_panel_file_tree_sizes_sort_and_remote_chrome() {
             assert!(has(&sbuf, "692K"));
             assert!(has(&sbuf, "56.0K"));
             assert!(has(&sbuf, "—"));
-            // `M` git mark is replaced by the size on `src` row (col 28 is part of `3.6G`, not `M`).
+            // `M` git mark is replaced by `3.6G` ending at col 28 (`G`).
             let (_, src_y2) = find(&sbuf, "\u{f07c} src").unwrap();
+            assert_eq!(sbuf[(28, src_y2)].symbol(), "G");
             assert_ne!(sbuf[(28, src_y2)].symbol(), "M");
         }
     }
@@ -1094,4 +1107,122 @@ fn servers_panel_file_tree_sizes_sort_and_remote_chrome() {
     md_state.slot = EditorSlot::Markdown(big_md);
     let (mbuf, _) = render(&md_state, 120, 36);
     assert!(has(&mbuf, "Paragraph block number 0"));
+}
+
+#[test]
+fn narrow_sidebar_keeps_gap_between_long_filename_and_git_mark() {
+    let mut s = base_state(true);
+    let base_theme = ui::theme::github_dark();
+    s.theme = Arc::new(ui::theme::resolve(&base_theme, false, Some(ui::icons::nerd_icons())));
+    s.layout.sidebar_width = 26;
+
+    let mut row_item = tree_row("src/exact-effort.test.ts", 1, false, false);
+    row_item.status = Some(FileStatus::Modified);
+    let mut ft = file_tree();
+    ft.rows = vec![tree_row("src", 0, true, true), row_item];
+    ft.cursor = Some(1);
+    ft.sort = TreeSort::Name;
+    s.sidebar.body = SidebarBody::Files(ft);
+
+    let (buf, _) = render(&s, 80, 24);
+    let (_, fy) = find(&buf, "exact-effort").unwrap();
+    let line = row(&buf, fy);
+    let sidebar_slice: String = line.chars().take(26).collect();
+    // Mark `M` sits at col 24 (`width - 2`), preceded by at least 1 space cell (col 23) and `…` (col 22).
+    assert_eq!(buf[(24, fy)].symbol(), "M", "expected M at col 24 in: {sidebar_slice:?}");
+    assert_eq!(buf[(23, fy)].symbol(), " ", "expected space gap before M in: {sidebar_slice:?}");
+    assert_eq!(buf[(22, fy)].symbol(), "…", "expected truncation ellipsis before gap in: {sidebar_slice:?}");
+    assert!(!sidebar_slice.contains("tsM"), "filename must never touch git mark: {sidebar_slice:?}");
+}
+
+#[test]
+fn context_menu_overlay_renders_items_separators_hits_and_flips_at_edges() {
+    let items = vec![
+        ContextMenuItem {
+            label: "New File".into(),
+            shortcut: "a".into(),
+            enabled: true,
+            danger: false,
+            separator_before: false,
+        },
+        ContextMenuItem {
+            label: "Rename".into(),
+            shortcut: "r".into(),
+            enabled: true,
+            danger: false,
+            separator_before: false,
+        },
+        ContextMenuItem {
+            label: "Paste".into(),
+            shortcut: "p".into(),
+            enabled: false,
+            danger: false,
+            separator_before: true,
+        },
+        ContextMenuItem {
+            label: "Delete".into(),
+            shortcut: "d".into(),
+            enabled: true,
+            danger: true,
+            separator_before: true,
+        },
+    ];
+
+    // 1. Normal anchor at (10, 8) on 80x24: no full-screen dim scrim, crisp items/shortcuts/separators.
+    let base = base_state(true);
+    let (plain_buf, _) = render(&base, 80, 24);
+    let mut s = base_state(true);
+    s.overlays.push(OverlayState::ContextMenu(ContextMenuOverlay {
+        x: 10,
+        y: 8,
+        items: items.clone(),
+        selected: 0,
+    }));
+    let c = s.theme.colors;
+    let (buf, hits) = render(&s, 80, 24);
+
+    // Background outside popup is NOT dimmed (matches plain_buf bg at (0, 0)).
+    assert_eq!(buf[(0, 0)].bg, plain_buf[(0, 0)].bg);
+    assert_eq!(hits.hit(0, 0).map(|r| &r.target), Some(&HitTarget::OverlayBackdrop));
+
+    // Rounded border anchored at (10, 8).
+    assert_eq!(buf[(10, 8)].symbol(), "╭");
+    assert!(has(&buf, "New File"));
+    assert!(has(&buf, "Rename"));
+    assert!(has(&buf, "Paste"));
+    assert!(has(&buf, "Delete"));
+
+    // Item 0 (selected) -> OverlayItem(0) with tree_selected_bg and shortcut `a`.
+    let (nx, ny) = find(&buf, "New File").unwrap();
+    assert_eq!(ny, 9);
+    assert_eq!(buf[(nx, ny)].bg, c.tree_selected_bg);
+    assert_eq!(hits.hit(nx, ny).map(|r| &r.target), Some(&HitTarget::OverlayItem(0)));
+
+    // Separator drawn above `Paste` (y = 11) and `Paste` disabled in faint fg (y = 12).
+    assert_eq!(buf[(11, 11)].symbol(), "─");
+    let (px, py) = find(&buf, "Paste").unwrap();
+    assert_eq!(py, 12);
+    assert_eq!(buf[(px, py)].fg, c.faint);
+    assert_eq!(hits.hit(px, py).map(|r| &r.target), Some(&HitTarget::OverlayItem(2)));
+
+    // Separator drawn above `Delete` (y = 13) and `Delete` danger in error fg (y = 14).
+    assert_eq!(buf[(11, 13)].symbol(), "─");
+    let (dx, dy) = find(&buf, "Delete").unwrap();
+    assert_eq!(dy, 14);
+    assert_eq!(buf[(dx, dy)].fg, c.error);
+    assert_eq!(hits.hit(dx, dy).map(|r| &r.target), Some(&HitTarget::OverlayItem(3)));
+
+    // 2. Bottom-right anchor (78, 22) on 80x24 flips left & up so the entire popup stays on screen.
+    let mut edge = base_state(false);
+    edge.overlays.push(OverlayState::ContextMenu(ContextMenuOverlay {
+        x: 78,
+        y: 22,
+        items,
+        selected: 1,
+    }));
+    let (ebuf, ehits) = render(&edge, 80, 24);
+    let (rx, ry) = find(&ebuf, "Rename").unwrap();
+    assert!(rx < 78 && ry < 22, "menu near bottom-right should flip left & up: ({rx}, {ry})");
+    assert_eq!(ehits.hit(rx, ry).map(|r| &r.target), Some(&HitTarget::OverlayItem(1)));
+    assert_eq!(ehits.hit(0, 0).map(|r| &r.target), Some(&HitTarget::OverlayBackdrop));
 }

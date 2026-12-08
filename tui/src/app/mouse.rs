@@ -123,18 +123,22 @@ impl App {
 
         match ev.kind {
             MouseEventKind::Moved => {
-                let next = self
-                    .hit
-                    .hit(col, row)
-                    .map(|h| &h.target)
-                    .filter(|t| is_hover_sensitive(t))
-                    .cloned();
+                let hit_target = self.hit.hit(col, row).map(|h| h.target.clone());
+                let mut changed = false;
+                if let Some(HitTarget::OverlayItem(i)) = &hit_target
+                    && let Some(Overlay::ContextMenu { entries, selected, .. }) = self.overlays.last_mut()
+                    && entries.get(*i).is_some_and(|(item, _)| item.enabled)
+                    && *selected != *i
+                {
+                    *selected = *i;
+                    changed = true;
+                }
+                let next = hit_target.filter(is_hover_sensitive);
                 if next != self.hover_target {
                     self.hover_target = next;
-                    true
-                } else {
-                    false
+                    changed = true;
                 }
+                changed
             }
             MouseEventKind::Up(_) => {
                 if let Some(drag) = self.drag.take() {
@@ -174,6 +178,12 @@ impl App {
                 }
                 self.handle_left_click(col, row);
                 true
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if self.peek {
+                    self.peek = false;
+                }
+                self.handle_right_click(col, row)
             }
             _ => false,
         }
@@ -538,6 +548,9 @@ impl App {
                         self.apply_completion(&ins);
                     }
                 }
+                Some(Overlay::ContextMenu { .. }) => {
+                    self.execute_context_menu_item(idx);
+                }
                 _ => {}
             },
             HitTarget::OverlayConfirm => {
@@ -547,6 +560,132 @@ impl App {
                 self.close_top_overlay();
             }
             HitTarget::OverlayPanel => {}
+        }
+    }
+
+    fn hit_under_overlay(&self, col: u16, row: u16) -> Option<HitRegion> {
+        self.hit
+            .regions
+            .iter()
+            .rev()
+            .find(|r| {
+                col >= r.area.x
+                    && col < r.area.right()
+                    && row >= r.area.y
+                    && row < r.area.bottom()
+                    && !matches!(
+                        r.target,
+                        HitTarget::OverlayBackdrop
+                            | HitTarget::OverlayPanel
+                            | HitTarget::OverlayItem(_)
+                            | HitTarget::OverlayConfirm
+                            | HitTarget::OverlayCancel
+                    )
+            })
+            .cloned()
+    }
+
+    fn handle_right_click(&mut self, col: u16, row: u16) -> bool {
+        let mut popped = false;
+        if matches!(self.overlays.last(), Some(Overlay::ContextMenu { .. })) {
+            self.overlays.pop();
+            popped = true;
+        }
+        // If another modal overlay is open, ignore right-click cleanly.
+        if !self.overlays.is_empty() {
+            return popped;
+        }
+
+        let Some(hit) = self.hit_under_overlay(col, row) else {
+            return popped;
+        };
+
+        let cm_item = |label: &str, shortcut: &str, enabled: bool, danger: bool, separator_before: bool| {
+            ContextMenuItem {
+                label: label.into(),
+                shortcut: shortcut.into(),
+                enabled,
+                danger,
+                separator_before,
+            }
+        };
+
+        match hit.target {
+            HitTarget::SidebarRow(idx) if self.sidebar_view == SidebarView::Files => {
+                let Some(node) = self.tree.rows.get(idx).cloned() else {
+                    return popped;
+                };
+                self.tree.cursor = idx;
+                self.tree_clear_marks();
+                self.focus = Focus::Tree;
+                self.keep_tree_visible();
+                let path = node.path;
+                let entries = if node.is_dir {
+                    let can_paste = !self.tree.clip.is_empty();
+                    vec![
+                        (cm_item("New File…", "a", true, false, false), ContextMenuAction::NewFileIn(path.clone())),
+                        (cm_item("New Folder…", "A", true, false, false), ContextMenuAction::NewFolderIn(path.clone())),
+                        (cm_item("Open as Workspace Root", "", true, false, false), ContextMenuAction::OpenWorkspaceRoot(path.clone())),
+                        (cm_item("Copy Path", "", true, false, true), ContextMenuAction::CopyPath(path.clone())),
+                        (cm_item("Copy Relative Path", "", true, false, false), ContextMenuAction::CopyRelativePath(path.clone())),
+                        (cm_item("Cut", "x", true, false, true), ContextMenuAction::TreeCut(path.clone())),
+                        (cm_item("Copy", "c", true, false, false), ContextMenuAction::TreeCopy(path.clone())),
+                        (cm_item("Paste", "p", can_paste, false, false), ContextMenuAction::TreePaste(path.clone())),
+                        (cm_item("Rename", "r", true, false, true), ContextMenuAction::RenamePath(path.clone())),
+                        (cm_item("Delete", "d", true, true, false), ContextMenuAction::DeletePath(path)),
+                    ]
+                } else {
+                    vec![
+                        (cm_item("Open", "", true, false, false), ContextMenuAction::OpenFile { path: path.clone(), preview: false }),
+                        (cm_item("Open Preview", "", true, false, false), ContextMenuAction::OpenFile { path: path.clone(), preview: true }),
+                        (cm_item("Copy Path", "", true, false, true), ContextMenuAction::CopyPath(path.clone())),
+                        (cm_item("Copy Relative Path", "", true, false, false), ContextMenuAction::CopyRelativePath(path.clone())),
+                        (cm_item("Cut", "x", true, false, true), ContextMenuAction::TreeCut(path.clone())),
+                        (cm_item("Copy", "c", true, false, false), ContextMenuAction::TreeCopy(path.clone())),
+                        (cm_item("Rename", "r", true, false, true), ContextMenuAction::RenamePath(path.clone())),
+                        (cm_item("Delete", "d", true, true, false), ContextMenuAction::DeletePath(path)),
+                    ]
+                };
+                self.open_context_menu(col, row, entries);
+                true
+            }
+            HitTarget::Tab(idx) => {
+                let Some(id) = self.tabs.get(idx).cloned() else {
+                    return popped;
+                };
+                let has_others = self.tabs.len() > 1;
+                let mut entries = vec![
+                    (cm_item("Close", "⌘W", true, false, false), ContextMenuAction::TabClose(id.clone())),
+                    (cm_item("Close Others", "", has_others, false, false), ContextMenuAction::TabCloseOthers(id.clone())),
+                ];
+                if let TabId::File(p) = id {
+                    entries.push((cm_item("Copy Path", "", true, false, true), ContextMenuAction::CopyPath(p.clone())));
+                    entries.push((cm_item("Copy Relative Path", "", true, false, false), ContextMenuAction::CopyRelativePath(p)));
+                }
+                self.open_context_menu(col, row, entries);
+                true
+            }
+            HitTarget::EditorText => {
+                self.focus = Focus::Editor;
+                let has_buf = self.active_buffer().is_some();
+                let has_sel = self
+                    .active_buffer()
+                    .and_then(|b| b.doc.selected_text())
+                    .is_some_and(|s| !s.is_empty());
+                let mut entries = vec![
+                    (cm_item("Copy", "⌘C", has_sel, false, false), ContextMenuAction::EditorCopy),
+                    (cm_item("Cut", "⌘X", has_buf, false, false), ContextMenuAction::EditorCut),
+                    (cm_item("Paste", "⌘V", has_buf, false, false), ContextMenuAction::EditorPaste),
+                    (cm_item("Find in File", "⌘F", has_buf, false, true), ContextMenuAction::EditorFindInFile),
+                ];
+                if let Some(p) = self.active_path().cloned() {
+                    entries.push((cm_item("Copy Path", "", true, false, true), ContextMenuAction::CopyPath(p.clone())));
+                    entries.push((cm_item("Copy Relative Path", "", true, false, false), ContextMenuAction::CopyRelativePath(p)));
+                }
+                self.open_context_menu(col, row, entries);
+                true
+            }
+            _ => popped,
         }
     }
 }

@@ -2503,6 +2503,28 @@ pub struct KeyPeekOverlay {
     pub sections: Vec<HelpSection>,
 }
 
+/// One row of a right-click floating context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextMenuItem {
+    pub label: String,
+    /// Optional dim shortcut hint on the right (e.g. `"a"`, `"r"`, `"d"`, `"⌘C"`).
+    pub shortcut: String,
+    pub enabled: bool,
+    pub danger: bool,
+    /// Draw a subtle 1-row separator rule above this item.
+    pub separator_before: bool,
+}
+
+/// Floating right-click context menu anchored at `(x, y)` (no full-screen dim scrim).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextMenuOverlay {
+    /// Anchor screen cell (pointer column, row).
+    pub x: u16,
+    pub y: u16,
+    pub items: Vec<ContextMenuItem>,
+    pub selected: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum OverlayState {
     Prompt(PromptOverlay),
@@ -2517,6 +2539,8 @@ pub enum OverlayState {
     Completion { items: Vec<CompletionItem>, selected: usize },
     /// Hover documentation / problem detail card near the caret.
     Hover { title: String, lines: Vec<String> },
+    /// Right-click floating context menu anchored at pointer cell.
+    ContextMenu(ContextMenuOverlay),
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

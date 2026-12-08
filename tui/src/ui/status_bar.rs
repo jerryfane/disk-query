@@ -81,7 +81,6 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, state: &StatusBarState, cx: &
     let right_w: u16 = problems.as_ref().map(|(s, _)| group_w(s)).unwrap_or(0)
         + if state.dirty { group_w(glyphs::UNSAVED) } else { 0 }
         + loc_text.as_deref().map(group_w).unwrap_or(0)
-        + state.filetype.as_deref().map(group_w).unwrap_or(0)
         + search_w
         + 1;
 
@@ -266,14 +265,6 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, state: &StatusBarState, cx: &
             put(buf, rx, y, lt, st(c.dim, bg), r.right());
             cx.hit(r, HitTarget::StatusCursor);
             rx = r.right();
-        }
-    }
-
-    if let Some(ft) = &state.filetype {
-        let w = width(ft) + 2;
-        if rx + w <= area.right() {
-            put(buf, rx, y, ft, st(c.accent, c.bar_bg), area.right());
-            rx = rx.saturating_add(w);
         }
     }
 

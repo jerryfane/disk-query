@@ -784,6 +784,15 @@ impl App {
                 Overlay::Hover { title, lines } => {
                     out.push(OverlayState::Hover { title: title.clone(), lines: lines.clone() });
                 }
+                Overlay::ContextMenu { x, y, entries, selected } => {
+                    let items: Vec<ContextMenuItem> = entries.iter().map(|(item, _)| item.clone()).collect();
+                    out.push(OverlayState::ContextMenu(ContextMenuOverlay {
+                        x: *x,
+                        y: *y,
+                        items,
+                        selected: *selected,
+                    }));
+                }
             }
         }
         if self.peek {

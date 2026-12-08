@@ -83,11 +83,11 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, state: &FileTreeState, focuse
     let root_row = Rect::new(area.x, area.y + 1, area.width, 1);
     fill(buf, root_row, c.sidebar_bg);
     let root_upper = state.root_name.to_uppercase();
-    let max_root = area.width.saturating_sub(3) as usize;
+    let max_root = area.width.saturating_sub(2) as usize;
     let root_label = cut_cow(&root_upper, max_root);
     let root_w = width(&root_label);
-    if root_w > 0 && area.width > 2 {
-        let proj_rect = Rect::new(area.x + 2, area.y + 1, root_w, 1);
+    if root_w > 0 && area.width > 1 {
+        let proj_rect = Rect::new(area.x + 1, area.y + 1, root_w, 1);
         let hovered = cx.hovered(proj_rect);
         let bg = if hovered { c.hover_bg } else { c.sidebar_bg };
         let fg = if focused || hovered { c.text } else { c.dim };
@@ -165,12 +165,17 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, state: &FileTreeState, focuse
             c.text
         };
 
+        let patched_icons = cx.t.icons.as_ref().is_some_and(|t| t.patched_font);
+        // Unified left margin: depth-0 icons start at `area.x + 1` (aligned with `Files`,
+        // `EXPLORER`, and repo title).
         let gx = list_area.x.saturating_add(indent + 1);
         let sym_cols: u16 = if row.node.symlink { 2 } else { 0 };
-        let mut content_right = list_area.right();
+        // Leave 1 clean space before the sidebar divider even when no badge is shown.
+        let mut content_right = list_area.right().saturating_sub(1);
 
-        // Right column: in Size Mode (`TreeSort::SizeDesc`) show compact disk size IN PLACE OF
-        // the `U`/`M`/`D`/`A` git mark; in Name Mode show the git mark and NO disk sizes.
+        // Unified right margin (`area.right() - 2`, leaving 1 clean space before divider):
+        // in Size Mode (`TreeSort::SizeDesc`) show compact disk size IN PLACE OF git marks;
+        // in Name Mode show git mark (`M`/`A`/`U`/`D`) and NO disk sizes.
         if size_mode {
             let (sz_str, sz_fg) = match row.node.size_bytes {
                 Some(b) => (
@@ -180,23 +185,29 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, state: &FileTreeState, focuse
                 None => ("—", c.faint),
             };
             let sw = width(sz_str);
-            if content_right > gx.saturating_add(sw + 7) {
-                let sz_x = content_right - sw - 1;
-                put(buf, sz_x, y, sz_str, st(sz_fg, bg), content_right);
+            if list_area.right() > gx.saturating_add(sw + 6) {
+                let sz_x = list_area.right() - sw - 1;
+                put(buf, sz_x, y, sz_str, st(sz_fg, bg), list_area.right());
                 content_right = sz_x.saturating_sub(1);
             }
         } else if let Some(mark) = row.status {
             if list_area.width >= 2 {
                 let mx = list_area.right() - 2;
                 put(buf, mx, y, status_mark_padded(mark), st(status_color(mark, &c), bg), list_area.right());
-                content_right = mx;
+                // Always leave at least 1 space cell between filename and git mark.
+                content_right = mx.saturating_sub(1);
             }
         }
 
-        // Draw icon + space + name after indent (aligned across folders & files).
+        // Draw icon + spacing + name: 1-cell icon + 1 space (`gx + 2`), keeping 1 space after
+        // wider 2-cell fallback glyphs too.
         if gx < content_right {
             let after_glyph = put(buf, gx, y, glyph, st(glyph_color, bg), content_right);
-            let name_x = after_glyph.saturating_add(1);
+            let name_x = if patched_icons {
+                gx.saturating_add(2).max(after_glyph.saturating_add(1))
+            } else {
+                after_glyph.saturating_add(1)
+            };
             let name_room = content_right.saturating_sub(name_x).saturating_sub(sym_cols) as usize;
             if name_room > 0 {
                 let short_name = cut_cow(&row.node.name, name_room);

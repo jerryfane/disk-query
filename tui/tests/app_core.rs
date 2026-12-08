@@ -1531,3 +1531,147 @@ fn file_search_tilde_home_expansion_inside_outside_root_and_line_col() {
         panic!("expected Files sidebar");
     }
 }
+
+#[test]
+fn right_click_context_menu_file_folder_copy_path_paste_backdrop_and_keyboard() {
+    let proj = TempDir::new().unwrap();
+    let cfg = TempDir::new().unwrap();
+    let sub = proj.path().join("alpha_dir");
+    std::fs::create_dir_all(&sub).unwrap();
+    let file = proj.path().join("beta.rs");
+    std::fs::write(&file, "fn beta() {}\n").unwrap();
+
+    let mut app = make_app(&proj, &cfg, EntryMode::Folder, None);
+    let (hit, _) = render_once(&mut app, 120, 36);
+
+    // Row 0 is `alpha_dir`, Row 1 is `beta.rs` (dirs sort before files).
+    let dir_row = hit
+        .regions
+        .iter()
+        .find(|r| r.target == HitTarget::SidebarRow(0))
+        .expect("SidebarRow(0)")
+        .area;
+    let file_row = hit
+        .regions
+        .iter()
+        .find(|r| r.target == HitTarget::SidebarRow(1))
+        .expect("SidebarRow(1)")
+        .area;
+
+    // 1. Right-click on file row opens ContextMenu with Open, Copy Path, Copy Relative Path, Rename, Delete.
+    app.handle(mouse(MouseEventKind::Down(MouseButton::Right), file_row.x + 2, file_row.y));
+    assert_eq!(app.overlay_count(), 1);
+    let file_labels: Vec<String> = match app.render_state().overlays.last() {
+        Some(OverlayState::ContextMenu(cm)) => cm.items.iter().map(|i| i.label.clone()).collect(),
+        other => panic!("expected ContextMenu, got {other:?}"),
+    };
+    for expected in ["Open", "Open Preview", "Copy Path", "Copy Relative Path", "Cut", "Copy", "Rename", "Delete"] {
+        assert!(
+            file_labels.iter().any(|l| l == expected),
+            "file context menu missing {expected:?}: {file_labels:?}"
+        );
+    }
+
+    // Click `Copy Path` (index 2) -> copies absolute path via OSC 52 and closes menu.
+    let (hit_cm, _) = render_once(&mut app, 120, 36);
+    let copy_path_idx = file_labels.iter().position(|l| l == "Copy Path").unwrap();
+    let copy_path_area = hit_cm
+        .regions
+        .iter()
+        .find(|r| r.target == HitTarget::OverlayItem(copy_path_idx))
+        .expect("Copy Path hit target")
+        .area;
+    app.handle(mouse(MouseEventKind::Down(MouseButton::Left), copy_path_area.x + 1, copy_path_area.y));
+    assert_eq!(app.overlay_count(), 0);
+    let abs_expected = dq_tui::core::clipboard::osc52(&file.to_string_lossy());
+    assert_eq!(app.take_osc52(), Some(abs_expected));
+
+    // Re-open on file row and click `Copy Relative Path` -> copies `"beta.rs"` and closes menu.
+    let _ = render_once(&mut app, 120, 36);
+    app.handle(mouse(MouseEventKind::Down(MouseButton::Right), file_row.x + 2, file_row.y));
+    let (hit_cm2, _) = render_once(&mut app, 120, 36);
+    let copy_rel_idx = file_labels.iter().position(|l| l == "Copy Relative Path").unwrap();
+    let copy_rel_area = hit_cm2
+        .regions
+        .iter()
+        .find(|r| r.target == HitTarget::OverlayItem(copy_rel_idx))
+        .expect("Copy Relative Path hit target")
+        .area;
+    app.handle(mouse(MouseEventKind::Down(MouseButton::Left), copy_rel_area.x + 1, copy_rel_area.y));
+    assert_eq!(app.overlay_count(), 0);
+    assert_eq!(app.take_osc52(), Some(dq_tui::core::clipboard::osc52("beta.rs")));
+
+    // 2. Right-click on folder row -> Paste is disabled initially; after Copy, Paste becomes enabled!
+    let _ = render_once(&mut app, 120, 36);
+    app.handle(mouse(MouseEventKind::Down(MouseButton::Right), dir_row.x + 2, dir_row.y));
+    let (dir_labels, paste_enabled_before) = match app.render_state().overlays.last() {
+        Some(OverlayState::ContextMenu(cm)) => {
+            let labels: Vec<String> = cm.items.iter().map(|i| i.label.clone()).collect();
+            let paste_en = cm.items.iter().find(|i| i.label == "Paste").unwrap().enabled;
+            (labels, paste_en)
+        }
+        other => panic!("expected ContextMenu, got {other:?}"),
+    };
+    for expected in [
+        "New File…",
+        "New Folder…",
+        "Open as Workspace Root",
+        "Copy Path",
+        "Copy Relative Path",
+        "Paste",
+        "Rename",
+        "Delete",
+    ] {
+        assert!(
+            dir_labels.iter().any(|l| l == expected),
+            "folder context menu missing {expected:?}: {dir_labels:?}"
+        );
+    }
+    assert!(!paste_enabled_before, "Paste must be disabled when tree clip is empty");
+
+    // Right-clicking the file row while folder menu is open moves menu straight to file row!
+    let _ = render_once(&mut app, 120, 36);
+    app.handle(mouse(MouseEventKind::Down(MouseButton::Right), file_row.x + 2, file_row.y));
+    assert_eq!(app.overlay_count(), 1);
+    let copy_idx = match app.render_state().overlays.last() {
+        Some(OverlayState::ContextMenu(cm)) => cm.items.iter().position(|i| i.label == "Copy").unwrap(),
+        other => panic!("expected moved ContextMenu, got {other:?}"),
+    };
+    let (hit_cm3, _) = render_once(&mut app, 120, 36);
+    let copy_area = hit_cm3
+        .regions
+        .iter()
+        .find(|r| r.target == HitTarget::OverlayItem(copy_idx))
+        .expect("Copy hit target")
+        .area;
+    app.handle(mouse(MouseEventKind::Down(MouseButton::Left), copy_area.x + 1, copy_area.y));
+    assert_eq!(app.overlay_count(), 0);
+
+    // Now right-click folder row again -> Paste is enabled!
+    let _ = render_once(&mut app, 120, 36);
+    app.handle(mouse(MouseEventKind::Down(MouseButton::Right), dir_row.x + 2, dir_row.y));
+    let paste_enabled_after = match app.render_state().overlays.last() {
+        Some(OverlayState::ContextMenu(cm)) => cm.items.iter().find(|i| i.label == "Paste").unwrap().enabled,
+        other => panic!("expected ContextMenu, got {other:?}"),
+    };
+    assert!(paste_enabled_after, "Paste must be enabled after Copy");
+
+    // 3. Clicking OverlayBackdrop dismisses the menu; Esc dismisses; Down + Enter executes highlighted item!
+    let _ = render_once(&mut app, 120, 36);
+    app.handle(mouse(MouseEventKind::Down(MouseButton::Left), 110, 30));
+    assert_eq!(app.overlay_count(), 0, "clicking backdrop must dismiss context menu");
+
+    let _ = render_once(&mut app, 120, 36);
+    app.handle(mouse(MouseEventKind::Down(MouseButton::Right), file_row.x + 2, file_row.y));
+    assert_eq!(app.overlay_count(), 1);
+    app.handle(plain(KeyCode::Esc));
+    assert_eq!(app.overlay_count(), 0, "Esc must dismiss context menu");
+
+    // Keyboard Down + Enter on file context menu executes item 1 (`Open Preview`), opening beta.rs!
+    let _ = render_once(&mut app, 120, 36);
+    app.handle(mouse(MouseEventKind::Down(MouseButton::Right), file_row.x + 2, file_row.y));
+    app.handle(plain(KeyCode::Down));
+    app.handle(plain(KeyCode::Enter));
+    assert_eq!(app.overlay_count(), 0);
+    assert_eq!(app.active_path(), Some(&file));
+}

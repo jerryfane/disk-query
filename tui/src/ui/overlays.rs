@@ -14,10 +14,10 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier};
 
 use crate::types::{
-    ChoiceOverlay, CompletionItem, ConfirmOverlay, Diagnostic, HelpOverlay, HelpSection, HitTarget,
-    KeyPeekOverlay, KeyScope, ListItem, ListKind, ListOverlay, OverlayState, ProblemRow,
-    ProblemsOverlay, PromptOverlay, SearchMatch, SearchOptions, SearchOverlay, SearchScope,
-    Severity, StyledLine, UiColors, glyphs,
+    ChoiceOverlay, CompletionItem, ConfirmOverlay, ContextMenuOverlay, Diagnostic, HelpOverlay,
+    HelpSection, HitTarget, KeyPeekOverlay, KeyScope, ListItem, ListKind, ListOverlay,
+    OverlayState, ProblemRow, ProblemsOverlay, PromptOverlay, SearchMatch, SearchOptions,
+    SearchOverlay, SearchScope, Severity, StyledLine, UiColors, glyphs,
 };
 
 use super::draw::{
@@ -64,6 +64,7 @@ pub(crate) fn render(buf: &mut Buffer, screen: Rect, ov: &OverlayState, cx: &mut
             render_completion(buf, screen, items, *selected, cx);
         }
         OverlayState::Hover { title, lines } => render_hover(buf, screen, title, lines, cx),
+        OverlayState::ContextMenu(cm) => render_context_menu(buf, screen, cm, cx),
     }
 }
 
@@ -1515,5 +1516,116 @@ fn render_hover(buf: &mut Buffer, screen: Rect, title: &str, lines: &[String], c
             st(c.text, c.panel_bg),
             outer.right().saturating_sub(1),
         );
+    }
+}
+
+// ── 11. Context menu (right-click floating popup, no dim scrim) ─────────────
+
+fn render_context_menu(buf: &mut Buffer, screen: Rect, cm: &ContextMenuOverlay, cx: &mut Cx) {
+    if screen.width < 4 || screen.height < 3 || cm.items.is_empty() {
+        return;
+    }
+    let c = cx.c;
+
+    // Register full-screen backdrop first so clicking outside dismisses without dimming.
+    cx.hit(screen, HitTarget::OverlayBackdrop);
+
+    let sep_count = cm
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(i, it)| *i > 0 && it.separator_before)
+        .count();
+
+    let max_row_w = cm
+        .items
+        .iter()
+        .map(|it| {
+            let lw = width(&it.label);
+            let sw = if it.shortcut.is_empty() { 0 } else { 2 + width(&it.shortcut) };
+            lw + sw
+        })
+        .max()
+        .unwrap_or(0);
+
+    let max_w = screen.width.min(40);
+    let min_w = 18u16.min(max_w);
+    let w = (max_row_w.saturating_add(4)).clamp(min_w, max_w);
+    let h = ((2 + cm.items.len() + sep_count) as u16).min(screen.height);
+
+    // Anchor at pointer `(cm.x, cm.y)`; flip left/up when overflowing right/bottom edge.
+    let x = if cm.x.saturating_add(w) > screen.right() {
+        cm.x.saturating_sub(w).max(screen.x).min(screen.right().saturating_sub(w))
+    } else {
+        cm.x.max(screen.x)
+    };
+    let y = if cm.y.saturating_add(h) > screen.bottom() {
+        cm.y.saturating_sub(h).max(screen.y).min(screen.bottom().saturating_sub(h))
+    } else {
+        cm.y.max(screen.y)
+    };
+
+    let box_rect = Rect::new(x, y, w, h);
+    rounded_box(buf, box_rect, c.border, c.panel_bg, "", st(c.text, c.panel_bg));
+    cx.hit(box_rect, HitTarget::OverlayPanel);
+
+    let inner_x = box_rect.x + 1;
+    let inner_w = box_rect.width.saturating_sub(2);
+    let inner_right = box_rect.right().saturating_sub(1);
+    let inner_bottom = box_rect.bottom().saturating_sub(1);
+    if inner_w == 0 {
+        return;
+    }
+
+    let mut ry = box_rect.y + 1;
+    let sep_rule = "─".repeat(usize::from(inner_w));
+    for (idx, item) in cm.items.iter().enumerate() {
+        if ry >= inner_bottom {
+            break;
+        }
+        if idx > 0 && item.separator_before {
+            put(buf, inner_x, ry, &sep_rule, st(c.border, c.panel_bg), inner_right);
+            ry += 1;
+            if ry >= inner_bottom {
+                break;
+            }
+        }
+
+        let row_rect = Rect::new(inner_x, ry, inner_w, 1);
+        let hovered = cx.hovered(row_rect);
+        let highlighted = item.enabled && (hovered || idx == cm.selected);
+        let bg = if highlighted {
+            if idx == cm.selected { c.tree_selected_bg } else { c.hover_bg }
+        } else {
+            c.panel_bg
+        };
+        fill(buf, row_rect, bg);
+
+        let label_fg = if !item.enabled {
+            c.faint
+        } else if item.danger {
+            c.error
+        } else {
+            c.text
+        };
+        let sc_fg = if !item.enabled { c.faint } else { c.dim };
+
+        let text_x = inner_x.saturating_add(1).min(inner_right);
+        let mut text_right = inner_right.saturating_sub(1).max(text_x);
+        if !item.shortcut.is_empty() {
+            let sw = width(&item.shortcut);
+            if text_right > text_x + sw + 2 {
+                text_right = put_right(buf, text_right, ry, &item.shortcut, st(sc_fg, bg), text_x + 2);
+                text_right = text_right.saturating_sub(1);
+            }
+        }
+        let room = usize::from(text_right.saturating_sub(text_x));
+        if room > 0 {
+            let shown = cut(&item.label, room);
+            put(buf, text_x, ry, &shown, st(label_fg, bg), text_right);
+        }
+
+        cx.hit(row_rect, HitTarget::OverlayItem(idx));
+        ry += 1;
     }
 }

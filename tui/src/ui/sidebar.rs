@@ -42,7 +42,8 @@ fn render_tabs(buf: &mut Buffer, area: Rect, state: &SidebarState, cx: &mut Cx) 
     let strip_width = |labels: &[&str], pad: u16, gap: u16| -> u16 {
         let count = labels.len() as u16;
         let tabs: u16 = labels.iter().map(|l| width(l) + 2 * pad).sum();
-        1 + tabs + gap * count.saturating_sub(1)
+        let lead: u16 = if pad > 0 { 0 } else { 1 };
+        lead + tabs + gap * count.saturating_sub(1)
     };
     let (long, pad, gap) = if strip_width(&names, 1, 1) <= area.width {
         (true, 1u16, 1u16)
@@ -56,7 +57,9 @@ fn render_tabs(buf: &mut Buffer, area: Rect, state: &SidebarState, cx: &mut Cx) 
         (false, 0, 1)
     };
 
-    let mut x = area.x.saturating_add(1);
+    // Unified left margin (`area.x + 1`): start pill at `area.x` when padded (`" Files "`)
+    // so the text starts at `area.x + 1` (or start directly at `area.x + 1` when unpadded).
+    let mut x = area.x.saturating_add(if pad > 0 { 0 } else { 1 });
     for (idx, view) in SidebarView::ALL.iter().copied().enumerate() {
         if x >= area.right() {
             break;
@@ -71,7 +74,7 @@ fn render_tabs(buf: &mut Buffer, area: Rect, state: &SidebarState, cx: &mut Cx) 
         } else if hovered {
             c.hover_bg
         } else {
-            c.sidebar_bg
+            c.bar_bg
         };
         let fg = if active {
             if state.focused { c.status_fg } else { c.text }
@@ -90,7 +93,7 @@ fn render_tabs(buf: &mut Buffer, area: Rect, state: &SidebarState, cx: &mut Cx) 
 }
 
 /// Shared panel header (`EXPLORER`, `SOURCE CONTROL`, `FLEET`, `EXTENSIONS`):
-/// 1 row in `sidebar_bg`, left-padded by 2, uppercased title in `dim` (focused) or `faint`.
+/// 1 row in `sidebar_bg`, left-padded by 1 (`area.x + 1`), uppercased title in `dim` (focused) or `faint`.
 /// `right_reserved` reserves columns on the right for caller-drawn buttons/headlines.
 pub(crate) fn panel_header(buf: &mut Buffer, area: Rect, title: &str, focused: bool, right_reserved: u16, cx: &Cx) {
     if area.width == 0 || area.height == 0 {
@@ -99,11 +102,11 @@ pub(crate) fn panel_header(buf: &mut Buffer, area: Rect, title: &str, focused: b
     let c = cx.c;
     let row = Rect::new(area.x, area.y, area.width, 1);
     fill(buf, row, c.sidebar_bg);
-    let max_title = area.width.saturating_sub(3 + right_reserved) as usize;
+    let max_title = area.width.saturating_sub(2 + right_reserved) as usize;
     if max_title > 0 {
         let fg = if focused { c.dim } else { c.faint };
         let text = cut(&title.to_uppercase(), max_title);
-        put(buf, area.x + 2, area.y, &text, st(fg, c.sidebar_bg), area.right().saturating_sub(right_reserved));
+        put(buf, area.x + 1, area.y, &text, st(fg, c.sidebar_bg), area.right().saturating_sub(right_reserved));
     }
 }
 
