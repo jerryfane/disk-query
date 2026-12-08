@@ -137,6 +137,11 @@ fn install_service_for_exact(
     <string>--interval</string>
     <string>{interval}</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:{home}/.local/bin</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -157,6 +162,7 @@ fn install_service_for_exact(
             idx = xml_escape(&index_path.display().to_string()),
             root = xml_escape(&canonical_root.display().to_string()),
             interval = interval_secs.max(5),
+            home = xml_escape(&std::env::var("HOME").unwrap_or_default()),
             log = xml_escape(&log_path.display().to_string()),
         );
 

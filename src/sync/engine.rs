@@ -486,11 +486,28 @@ pub fn run_sync_once(opts: &SyncOptions) -> io::Result<SyncStats> {
 /// Run a live bidirectional watch daemon over a persistent SSH session to `opts.remote_spec`.
 /// Uses native OS FSEvents (macOS) / inotify (Linux) on BOTH sides for sub-second sync.
 pub fn run_sync_watch(opts: &SyncOptions, stop: Arc<AtomicBool>) -> io::Result<()> {
+    run_sync_watch_with_hooks(opts, stop, None, None)
+}
+
+/// Live bidirectional watch loop that can share the parent `dq watch` daemon's single
+/// kernel FSEvents/fanotify stream (`external_dirty`) and notify the local `.dqi` index
+/// immediately whenever remote edits are pulled locally (`on_local_mutated`).
+pub fn run_sync_watch_with_hooks(
+    opts: &SyncOptions,
+    stop: Arc<AtomicBool>,
+    external_dirty: Option<Arc<Mutex<Vec<String>>>>,
+    on_local_mutated: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+) -> io::Result<()> {
     let local_root = canonicalize_clean(&opts.local_root);
     fs::create_dir_all(&local_root)?;
     let (host, remote_dir) = parse_remote_spec(&opts.remote_spec)?;
     let mut state = PairState::load_or_empty(&local_root, &opts.remote_spec);
-    let local_watcher = NativeDirtyWatcher::start(&local_root).ok();
+    // Only open a private FSEvents/inotify stream when NOT embedded inside `dq watch`.
+    let local_watcher = if external_dirty.is_none() {
+        NativeDirtyWatcher::start(&local_root).ok()
+    } else {
+        None
+    };
 
     let mut backoff_secs = 2u64;
     while !stop.load(Ordering::Relaxed) {
@@ -518,6 +535,11 @@ pub fn run_sync_watch(opts: &SyncOptions, stop: Arc<AtomicBool>) -> io::Result<(
             true,
         ) {
             Ok(st) => {
+                if st.pulled_files + st.deleted_local + st.reflinked_files > 0 {
+                    if let Some(cb) = &on_local_mutated {
+                        cb(&local_root);
+                    }
+                }
                 if opts.verbose
                     || st.pushed_files + st.pulled_files + st.deleted_local + st.deleted_remote > 0
                 {
@@ -543,13 +565,18 @@ pub fn run_sync_watch(opts: &SyncOptions, stop: Arc<AtomicBool>) -> io::Result<(
             }
         }
 
-        // Live event loop: watch both local FSEvents/inotify and remote WatchPollReq.
+        // Live event loop: watch both local (shared or private) and remote WatchPollReq.
         let mut last_full_check = Instant::now();
         while !stop.load(Ordering::Relaxed) {
-            let local_dirty = local_watcher
-                .as_ref()
-                .map(|w| w.poll_dirty_rel_dirs(&local_root, Duration::from_millis(50)))
-                .unwrap_or_default();
+            let local_dirty = if let Some(ext) = &external_dirty {
+                let mut g = ext.lock().unwrap();
+                std::mem::take(&mut *g)
+            } else {
+                local_watcher
+                    .as_ref()
+                    .map(|w| w.poll_dirty_rel_dirs(&local_root, Duration::from_millis(50)))
+                    .unwrap_or_default()
+            };
 
             let remote_dirty = match (|| -> io::Result<Vec<String>> {
                 write_msg(
@@ -594,6 +621,11 @@ pub fn run_sync_watch(opts: &SyncOptions, stop: Arc<AtomicBool>) -> io::Result<(
                     Ok(mut st) => {
                         st.wire_rx_bytes = conn.rx_bytes.load(Ordering::Relaxed).saturating_sub(rx_before);
                         st.wire_tx_bytes = conn.tx_bytes.load(Ordering::Relaxed).saturating_sub(tx_before);
+                        if st.pulled_files + st.deleted_local + st.reflinked_files > 0 {
+                            if let Some(cb) = &on_local_mutated {
+                                cb(&local_root);
+                            }
+                        }
                         if st.pushed_files
                             + st.pulled_files
                             + st.deleted_local

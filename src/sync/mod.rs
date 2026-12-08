@@ -19,11 +19,11 @@ pub mod tree;
 
 pub use config::{
     add_pair, install_sync_service, run_multi_pair_daemon, sync_service_status,
-    uninstall_sync_service, SyncConfigFile, SyncPairConfig,
+    uninstall_sync_service, SyncConfigFile, SyncPairConfig, SyncSupervisor,
 };
 pub use engine::{
     parse_remote_spec, run_agent_io, run_agent_stdio, run_sync_once, run_sync_watch,
-    sync_session_pass, SyncOptions, SyncStats,
+    run_sync_watch_with_hooks, sync_session_pass, SyncOptions, SyncStats,
 };
 pub use state::{PairState, SyncDirection};
 pub use stream::{run_stream_get_agent, run_stream_put_agent};

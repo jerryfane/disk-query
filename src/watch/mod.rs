@@ -288,6 +288,13 @@ pub fn run_watch_daemon(
 
     let pending: Arc<Mutex<Vec<DirtyEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
+    // Share this single daemon + kernel FS event stream with any configured `dq sync` pairs
+    // whose local directory is covered by `canonical_root` (zero extra LaunchAgents/watchers!).
+    let sync_sup = crate::sync::SyncSupervisor::start(
+        canonical_root.clone(),
+        Arc::clone(&pending),
+        Arc::clone(&stop),
+    );
 
     #[cfg(target_os = "macos")]
     {
@@ -306,18 +313,29 @@ pub fn run_watch_daemon(
             Arc::clone(&latest_id),
         )?;
 
+        let mut index_batch: Vec<DirtyEvent> = Vec::new();
+        let mut last_flush = Instant::now();
         loop {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            std::thread::sleep(flush_interval);
-            let batch = {
+            std::thread::sleep(Duration::from_millis(250));
+            let fresh = {
                 let mut guard = pending.lock().unwrap();
                 std::mem::take(&mut *guard)
             };
-            if batch.is_empty() {
+            if !fresh.is_empty() {
+                sync_sup.notify_dirty_events(&fresh);
+                index_batch.extend(fresh);
+            }
+            if last_flush.elapsed() < flush_interval {
                 continue;
             }
+            last_flush = Instant::now();
+            if index_batch.is_empty() {
+                continue;
+            }
+            let batch = std::mem::take(&mut index_batch);
             let t0 = Instant::now();
             let cur_id = latest_id
                 .load(Ordering::Acquire)
@@ -385,15 +403,26 @@ pub fn run_watch_daemon(
                 flush_interval.as_secs()
             );
             let mut gen = initial_cursor;
+            let mut index_batch: Vec<DirtyEvent> = Vec::new();
+            let mut last_flush = Instant::now();
             loop {
-                std::thread::sleep(flush_interval);
-                let batch = {
+                std::thread::sleep(Duration::from_millis(250));
+                let fresh = {
                     let mut guard = pending.lock().unwrap();
                     std::mem::take(&mut *guard)
                 };
-                if batch.is_empty() {
+                if !fresh.is_empty() {
+                    sync_sup.notify_dirty_events(&fresh);
+                    index_batch.extend(fresh);
+                }
+                if last_flush.elapsed() < flush_interval {
                     continue;
                 }
+                last_flush = Instant::now();
+                if index_batch.is_empty() {
+                    continue;
+                }
+                let batch = std::mem::take(&mut index_batch);
                 let t0 = Instant::now();
                 gen = gen.wrapping_add(1);
                 let stats = apply_watch_batch(index_path, &batch, opts, gen)?;
