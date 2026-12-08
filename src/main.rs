@@ -439,6 +439,14 @@ enum Commands {
         action: ServiceAction,
     },
 
+    /// Launch the interactive terminal code editor (`dq tui [path[:line[:col]]]` or `dq tui diffs`)
+    #[command(disable_help_flag = true, disable_version_flag = true)]
+    Tui {
+        /// Arguments passed directly to the TUI (`[path[:line[:col]]]`, `diffs [path]`, `--help`, `--version`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
     /// Benchmark scan speed, parallel recursive top, parallel SIMD find, and fuzzy search
     Bench {
         /// Directory to benchmark
@@ -738,8 +746,7 @@ impl Drop for TrigramSpinner {
     }
 }
 
-fn run() -> Result<(), String> {
-    let cli = Cli::parse();
+fn run(cli: Cli) -> Result<(), String> {
     let explicit_index = cli.index.as_deref().map(expand_index_path);
 
     match cli.command {
@@ -2088,6 +2095,8 @@ fn run() -> Result<(), String> {
             }
         },
 
+        Commands::Tui { .. } => unreachable!("handled in main"),
+
         Commands::Bench {
             root,
             one_file_system,
@@ -2165,7 +2174,11 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let cli = Cli::parse();
+    if let Commands::Tui { args } = cli.command {
+        return ExitCode::from(dq_tui::run_cli(&args) as u8);
+    }
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");

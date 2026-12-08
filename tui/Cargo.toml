@@ -1,0 +1,59 @@
+[package]
+name = "dq-tui"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Terminal code editor for Disk Query (dq), heavily inspired by letstri/druk"
+license = "MIT"
+
+[lib]
+name = "dq_tui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dq-tui"
+path = "src/main.rs"
+
+[dependencies]
+# TUI. `crossterm_0_29` pins ratatui's backend to the same crossterm as ours, so
+# `ratatui::crossterm` and `crossterm` are one crate (no duplicate event types).
+ratatui = { version = "0.30", default-features = false, features = [
+    "crossterm_0_29",
+    "layout-cache",
+    "macros",
+    "underline-color",
+] }
+crossterm = "0.29"
+
+# CLI (help/version text is hand-written for parity; clap is available for helpers).
+clap = { version = "4", features = ["derive"] }
+
+# Persistence: config.json, sessions.json, review.json, extension manifests, LSP JSON-RPC.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Text.
+unicode-width = "0.2"
+unicode-segmentation = "1"
+regex = "1"
+
+# Line + word diff (Myers).
+similar = "3"
+
+# Filesystem: walking, .gitignore, watching.
+ignore = "0.4"
+walkdir = "2"
+notify = "9"
+
+# OSC 52 clipboard payloads.
+base64 = "0.23"
+
+anyhow = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

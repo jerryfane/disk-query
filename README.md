@@ -150,3 +150,26 @@ Use `-i <path>` to target a specific `.dqi` file, `-x` (`--one-file-system`) to 
 | `dq stale --days 7 --json` (`1.23M` / `8.75M`) | **`3.79 ms` / `34.5 ms`** | **`1,040×` / `208× faster`** | full walk (`3.94s` / `7.18s`) | Parallel dir rollup |
 | `dq recent --since 24h --json` (`1.23M` / `8.75M`) | **`3.09 ms` / `23.9 ms`** | **`1,275×` / `300× faster`** | full walk (`3.94s` / `7.18s`) | Single-index recent writes |
 | `dq reclaim --json` (macOS 81k APFS / Linux 6.45M ZFS) | **`691 ms` / `207 ms`** | **`6.2×` / `49.4× faster`** | full disk scan (`4.31s` / `10.22s`) | Live APFS CoW (`1,569` clones) + ZFS snapshots (`427 GiB`) |
+
+---
+
+## Terminal Code Editor (`dq tui`)
+
+`dq` includes a built-in Rust + [Ratatui](https://github.com/ratatui/ratatui) terminal code editor under [`tui/`](./tui/README.md) (file tree, tabs, syntax highlighting for 25+ languages, Vim mode, fuzzy file picker, in-file & project search/replace, Git diffs/commit graph, review notes, Markdown preview, settings, and LSP support):
+
+```bash
+dq tui                  # open current directory in the terminal editor
+dq tui src/main.rs:42:7 # open a file at line 42, column 7
+dq tui diffs            # open straight on uncommitted Git changes
+dq tui --help           # editor usage & flags
+```
+
+You can also build or run it standalone from `tui/` (`cargo run --manifest-path tui/Cargo.toml -- .` → binary `dq-tui`).
+
+### Attribution & License (`tui/`)
+
+The [`tui/`](./tui/) terminal editor (`dq tui` / `dq-tui`) was **heavily inspired by [`letstri/druk`](https://github.com/letstri/druk)** by **Valerii Strilets** (UX, TUI layout, color palettes, keybindings, and config/session/review schemas).
+
+Its original MIT License is included in [`tui/LICENSE-DRUK`](./tui/LICENSE-DRUK):
+
+> MIT License — Copyright (c) 2026 Valerii Strilets. See [`tui/LICENSE-DRUK`](./tui/LICENSE-DRUK) for the full license text.

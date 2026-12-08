@@ -1,4 +1,7 @@
 /target
+target/
+tui/target/
+.cargo/
 *.sqi
 *.sqi.*
 .DS_Store
