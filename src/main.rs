@@ -70,6 +70,109 @@ enum ServiceAction {
 }
 
 #[derive(Subcommand)]
+enum SyncServiceAction {
+    /// Install & start background live sync daemon (macOS launchd / Linux systemd --user)
+    Install,
+    /// Stop & remove background live sync daemon
+    Uninstall,
+    /// Show background sync daemon status
+    Status,
+}
+
+#[derive(Subcommand)]
+enum SyncAction {
+    /// Run a one-shot sync between a local folder and `host:remote_dir` (or a named pair)
+    Run {
+        /// Local directory path OR configured pair name (when remote is omitted)
+        local_or_name: String,
+        /// Remote target in `host:path` form (e.g. `bork:~/Lightspark`)
+        remote: Option<String>,
+        /// Push local -> remote only
+        #[arg(long, conflicts_with = "pull")]
+        push: bool,
+        /// Pull remote -> local only
+        #[arg(long, conflicts_with = "push")]
+        pull: bool,
+        /// Do not propagate deletions
+        #[arg(long)]
+        no_delete: bool,
+        /// Preview actions without modifying files
+        #[arg(long)]
+        dry_run: bool,
+        /// Extra ignore glob pattern (repeatable; `.dqsyncignore` and `.stignore` are auto-loaded)
+        #[arg(long = "ignore")]
+        ignore: Vec<String>,
+        /// Include `.DS_Store` files (ignored by default)
+        #[arg(long)]
+        include_ds_store: bool,
+        /// Zstd compression level (1-19, default 3)
+        #[arg(long, default_value_t = 3)]
+        zstd_level: i32,
+        /// Worker threads
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+        /// Emit machine-readable JSON stats
+        #[arg(long)]
+        json: bool,
+    },
+    /// Keep a folder continuously synced in real time (FSEvents / inotify over persistent SSH)
+    Watch {
+        /// Local directory path OR configured pair name (when remote is omitted)
+        local_or_name: String,
+        /// Remote target in `host:path` form
+        remote: Option<String>,
+        /// Do not propagate deletions
+        #[arg(long)]
+        no_delete: bool,
+        /// Extra ignore glob pattern (repeatable)
+        #[arg(long = "ignore")]
+        ignore: Vec<String>,
+        /// Include `.DS_Store` files
+        #[arg(long)]
+        include_ds_store: bool,
+        /// Zstd compression level (1-19, default 3)
+        #[arg(long, default_value_t = 3)]
+        zstd_level: i32,
+        /// Worker threads
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+    },
+    /// Save a named sync pair to ~/.config/dq/sync.json
+    Add {
+        /// Short pair name (e.g. `lightspark`)
+        name: String,
+        /// Local directory path (e.g. `~/Lightspark`)
+        local: PathBuf,
+        /// Remote target in `host:path` form (e.g. `bork:~/Lightspark`)
+        remote: String,
+        /// Extra ignore glob pattern (repeatable)
+        #[arg(long = "ignore")]
+        ignore: Vec<String>,
+        /// Zstd compression level (1-19, default 3)
+        #[arg(long, default_value_t = 3)]
+        zstd_level: i32,
+    },
+    /// List configured sync pairs
+    List {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a configured sync pair
+    Remove {
+        /// Pair name to remove
+        name: String,
+    },
+    /// Run live bidirectional watchers for all configured pairs (used by background service)
+    Daemon,
+    /// Manage background sync service (macOS launchd / Linux systemd --user)
+    Service {
+        #[command(subcommand)]
+        action: SyncServiceAction,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Parallel scan of a directory, disk, or Git workspace into a compact DQI2 index
     Scan {
@@ -437,6 +540,19 @@ enum Commands {
     Service {
         #[command(subcommand)]
         action: ServiceAction,
+    },
+
+    /// Ultra-fast, low-bandwidth bidirectional folder sync (Syncthing replacement)
+    Sync {
+        #[command(subcommand)]
+        action: SyncAction,
+    },
+
+    /// Internal remote stdio RPC agent invoked over SSH by `dq sync`
+    #[command(name = "_sync-agent", hide = true)]
+    SyncAgent {
+        /// Root directory to serve
+        root: PathBuf,
     },
 
     /// Launch the interactive terminal code editor (`dq tui [path[:line[:col]]]` or `dq tui diffs`)
@@ -2096,6 +2212,240 @@ fn run(cli: Cli) -> Result<(), String> {
         },
 
         Commands::Tui { .. } => unreachable!("handled in main"),
+
+        Commands::SyncAgent { root } => {
+            dq::sync::run_agent_stdio(&root)
+                .map_err(|e| format!("_sync-agent failed: {e}"))?;
+        }
+
+        Commands::Sync { action } => match action {
+            SyncAction::Add {
+                name,
+                local,
+                remote,
+                ignore,
+                zstd_level,
+            } => {
+                let local = expand_index_path(&local.to_string_lossy());
+                let pair = dq::sync::add_pair(name, &local, remote, ignore, zstd_level)
+                    .map_err(|e| format!("sync add failed: {e}"))?;
+                println!("Added sync pair `{}`: {} <-> {}", pair.name, pair.local, pair.remote);
+            }
+            SyncAction::List { json } => {
+                let cfg = dq::sync::SyncConfigFile::load()
+                    .map_err(|e| format!("sync list failed: {e}"))?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&cfg.pairs)
+                            .map_err(|e| format!("json serialize failed: {e}"))?
+                    );
+                } else if cfg.pairs.is_empty() {
+                    println!("No sync pairs configured. Add one with: dq sync add <name> <local> <host:remote>");
+                } else {
+                    for p in &cfg.pairs {
+                        println!("{:<18} {} <-> {}", p.name, p.local, p.remote);
+                    }
+                }
+            }
+            SyncAction::Remove { name } => {
+                let mut cfg = dq::sync::SyncConfigFile::load()
+                    .map_err(|e| format!("sync remove failed: {e}"))?;
+                if cfg.remove(&name) {
+                    cfg.save().map_err(|e| format!("save failed: {e}"))?;
+                    println!("Removed sync pair `{name}`");
+                } else {
+                    return Err(format!("sync pair `{name}` not found"));
+                }
+            }
+            SyncAction::Daemon => {
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                dq::sync::run_multi_pair_daemon(stop)
+                    .map_err(|e| format!("sync daemon failed: {e}"))?;
+            }
+            SyncAction::Service { action } => match action {
+                SyncServiceAction::Install => {
+                    let msg = dq::sync::install_sync_service()
+                        .map_err(|e| format!("sync service install failed: {e}"))?;
+                    println!("{msg}");
+                }
+                SyncServiceAction::Uninstall => {
+                    let msg = dq::sync::uninstall_sync_service()
+                        .map_err(|e| format!("sync service uninstall failed: {e}"))?;
+                    println!("{msg}");
+                }
+                SyncServiceAction::Status => {
+                    let msg = dq::sync::sync_service_status()
+                        .map_err(|e| format!("sync service status failed: {e}"))?;
+                    println!("{msg}");
+                }
+            },
+            SyncAction::Run {
+                local_or_name,
+                remote,
+                push,
+                pull,
+                no_delete,
+                dry_run,
+                ignore,
+                include_ds_store,
+                zstd_level,
+                threads,
+                json,
+            } => {
+                let (local_root, remote_spec, mut extra_ignore, eff_zstd, eff_del, eff_ds) =
+                    if let Some(rem) = remote {
+                        (
+                            expand_index_path(&local_or_name),
+                            rem,
+                            ignore,
+                            zstd_level,
+                            !no_delete,
+                            include_ds_store,
+                        )
+                    } else {
+                        let cfg = dq::sync::SyncConfigFile::load()
+                            .map_err(|e| format!("load sync config failed: {e}"))?;
+                        let pair = cfg
+                            .pairs
+                            .into_iter()
+                            .find(|p| p.name == local_or_name)
+                            .ok_or_else(|| {
+                                format!(
+                                    "unknown sync pair `{local_or_name}` (pass `<local> <host:remote>` or configure with `dq sync add`)"
+                                )
+                            })?;
+                        let mut ig = pair.ignore;
+                        ig.extend(ignore);
+                        (
+                            PathBuf::from(pair.local),
+                            pair.remote,
+                            ig,
+                            pair.zstd_level,
+                            pair.delete && !no_delete,
+                            pair.include_ds_store || include_ds_store,
+                        )
+                    };
+                let _ = &mut extra_ignore;
+                let direction = if push {
+                    dq::sync::SyncDirection::PushOnly
+                } else if pull {
+                    dq::sync::SyncDirection::PullOnly
+                } else {
+                    dq::sync::SyncDirection::Bidirectional
+                };
+                let mut opts = dq::sync::SyncOptions {
+                    local_root,
+                    remote_spec,
+                    direction,
+                    allow_delete: eff_del,
+                    dry_run,
+                    ignore_patterns: extra_ignore,
+                    include_ds_store: eff_ds,
+                    zstd_level: eff_zstd,
+                    verbose: !json,
+                    ..Default::default()
+                };
+                if let Some(t) = threads {
+                    opts.threads = t.clamp(1, 32);
+                }
+                let stats = dq::sync::run_sync_once(&opts)
+                    .map_err(|e| format!("sync failed: {e}"))?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&stats)
+                            .map_err(|e| format!("json serialize failed: {e}"))?
+                    );
+                } else {
+                    let prefix = if dry_run { "[dry-run] " } else { "" };
+                    println!(
+                        "{prefix}Synced {} <-> {} in {:.2}s",
+                        opts.local_root.display(),
+                        opts.remote_spec,
+                        stats.elapsed_ms as f64 / 1000.0
+                    );
+                    println!(
+                        "  Files:     +{} pushed, +{} pulled, {} del-local, {} del-remote, {} reflinked, {} conflicts",
+                        stats.pushed_files,
+                        stats.pulled_files,
+                        stats.deleted_local,
+                        stats.deleted_remote,
+                        stats.reflinked_files,
+                        stats.conflicts_resolved
+                    );
+                    println!(
+                        "  Skipped:   {} files across {} unchanged Merkle subtrees",
+                        stats.skipped_files, stats.skipped_subtrees
+                    );
+                    println!(
+                        "  Bandwidth: {} logical -> {} wire ({:.1}x reduction; tx {} / rx {})",
+                        format_bytes(stats.logical_bytes),
+                        format_bytes(stats.total_wire_bytes()),
+                        stats.savings_factor(),
+                        format_bytes(stats.wire_tx_bytes),
+                        format_bytes(stats.wire_rx_bytes),
+                    );
+                }
+            }
+            SyncAction::Watch {
+                local_or_name,
+                remote,
+                no_delete,
+                ignore,
+                include_ds_store,
+                zstd_level,
+                threads,
+            } => {
+                let (local_root, remote_spec, extra_ignore, eff_zstd, eff_del, eff_ds) =
+                    if let Some(rem) = remote {
+                        (
+                            expand_index_path(&local_or_name),
+                            rem,
+                            ignore,
+                            zstd_level,
+                            !no_delete,
+                            include_ds_store,
+                        )
+                    } else {
+                        let cfg = dq::sync::SyncConfigFile::load()
+                            .map_err(|e| format!("load sync config failed: {e}"))?;
+                        let pair = cfg
+                            .pairs
+                            .into_iter()
+                            .find(|p| p.name == local_or_name)
+                            .ok_or_else(|| format!("unknown sync pair `{local_or_name}`"))?;
+                        let mut ig = pair.ignore;
+                        ig.extend(ignore);
+                        (
+                            PathBuf::from(pair.local),
+                            pair.remote,
+                            ig,
+                            pair.zstd_level,
+                            pair.delete && !no_delete,
+                            pair.include_ds_store || include_ds_store,
+                        )
+                    };
+                let mut opts = dq::sync::SyncOptions {
+                    local_root,
+                    remote_spec,
+                    direction: dq::sync::SyncDirection::Bidirectional,
+                    allow_delete: eff_del,
+                    dry_run: false,
+                    ignore_patterns: extra_ignore,
+                    include_ds_store: eff_ds,
+                    zstd_level: eff_zstd,
+                    verbose: true,
+                    ..Default::default()
+                };
+                if let Some(t) = threads {
+                    opts.threads = t.clamp(1, 32);
+                }
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                dq::sync::run_sync_watch(&opts, stop)
+                    .map_err(|e| format!("sync watch failed: {e}"))?;
+            }
+        },
 
         Commands::Bench {
             root,

@@ -9,6 +9,7 @@ pub mod platform;
 pub mod scanner;
 pub mod service;
 pub mod store;
+pub mod sync;
 pub mod trigram;
 pub mod updater;
 pub mod watch;
