@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::platform::canonicalize_clean;
 use crate::sync::chunker::{
-    atomic_write_file, chunk_file_fastcdc, hash_file_blake3, reflink_or_copy, set_mode_and_mtime,
-    ChunkRef, SMALL_FILE_THRESHOLD,
+    atomic_write_file, chunk_file_fastcdc, create_dir_all_writable, hash_file_blake3,
+    reflink_or_copy, set_mode_and_mtime, ChunkRef, SMALL_FILE_THRESHOLD,
 };
 use crate::sync::protocol::{
     pack_small_batch, read_msg, unpack_small_batch, write_msg, ChunkSource, CountingReader,
@@ -1843,13 +1843,23 @@ fn apply_meta_ops(root: &Path, ops: &[MetaOp]) -> io::Result<()> {
         match op {
             MetaOp::Mkdir { rel_path, mode } => {
                 let p = root.join(rel_path);
-                fs::create_dir_all(&p)?;
-                let _ = set_mode_and_mtime(&p, *mode, 0);
+                // If an existing regular file or symlink blocks directory creation, skip or replace safely.
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if !meta.file_type().is_dir() {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+                create_dir_all_writable(&p).map_err(|e| {
+                    io::Error::new(e.kind(), format!("mkdir {}: {e}", p.display()))
+                })?;
+                // Always keep owner rwx (0o700) on synced directories so subsequent file
+                // writes into read-only cache dirs (e.g. Go pkg/mod, CodeQL, Bazel) succeed.
+                let _ = set_mode_and_mtime(&p, *mode | 0o700, 0);
             }
             MetaOp::Symlink { rel_path, target } => {
                 let p = root.join(rel_path);
                 if let Some(parent) = p.parent() {
-                    fs::create_dir_all(parent)?;
+                    create_dir_all_writable(parent)?;
                 }
                 let _ = fs::remove_file(&p);
                 #[cfg(unix)]

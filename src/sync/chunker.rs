@@ -124,6 +124,32 @@ pub fn temp_path_for(dest: &Path) -> PathBuf {
     parent.join(format!(".dq-sync-tmp-{pid}-{seq}"))
 }
 
+/// Create `dir` and any missing ancestors, temporarily adding owner `rwx` (0o700) to
+/// existing read-only intermediate directories (common in CodeQL, Go pkg/mod, Bazel, Lean).
+pub fn create_dir_all_writable(dir: &Path) -> io::Result<()> {
+    if let Err(e) = fs::create_dir_all(dir) {
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            // Walk ancestors from shortest existing prefix downward and make them owner-rwx.
+            let mut cur = PathBuf::new();
+            for comp in dir.components() {
+                cur.push(comp);
+                if cur.is_dir() {
+                    ensure_dir_writable(&cur);
+                } else {
+                    if let Some(parent) = cur.parent() {
+                        ensure_dir_writable(parent);
+                    }
+                    fs::create_dir(&cur)?;
+                }
+            }
+            return Ok(());
+        }
+        return Err(e);
+    }
+    ensure_dir_writable(dir);
+    Ok(())
+}
+
 /// Atomically write a file by invoking `write_fn` on a sibling temp file, setting
 /// permissions and nanosecond mtime, and renaming into place.
 pub fn atomic_write_file<F>(dest: &Path, mode: u32, mtime_ns: i64, write_fn: F) -> io::Result<()>
@@ -132,7 +158,7 @@ where
 {
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+            create_dir_all_writable(parent)?;
         }
     }
     let tmp = temp_path_for(dest);
@@ -140,12 +166,28 @@ where
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&tmp)?;
+            .open(&tmp)
+            .map_err(|e| io::Error::new(e.kind(), format!("create {}: {e}", tmp.display())))?;
         write_fn(&mut f)?;
         f.flush()?;
         drop(f);
         set_mode_and_mtime(&tmp, mode, mtime_ns)?;
-        fs::rename(&tmp, dest)?;
+        if let Err(e) = fs::rename(&tmp, dest) {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                ensure_writable(dest);
+                if let Some(parent) = dest.parent() {
+                    ensure_dir_writable(parent);
+                }
+                fs::rename(&tmp, dest).map_err(|e2| {
+                    io::Error::new(e2.kind(), format!("rename -> {}: {e2}", dest.display()))
+                })?;
+            } else {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("rename -> {}: {e}", dest.display()),
+                ));
+            }
+        }
         Ok(())
     })();
     if res.is_err() {
@@ -159,16 +201,28 @@ where
 pub fn reflink_or_copy(src: &Path, dest: &Path, mode: u32, mtime_ns: i64) -> io::Result<()> {
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+            create_dir_all_writable(parent)?;
         }
     }
     let tmp = temp_path_for(dest);
     let res = (|| -> io::Result<()> {
         if !try_reflink(src, &tmp) {
-            fs::copy(src, &tmp)?;
+            fs::copy(src, &tmp).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("copy {} -> {}: {e}", src.display(), tmp.display()),
+                )
+            })?;
         }
         set_mode_and_mtime(&tmp, mode, mtime_ns)?;
-        fs::rename(&tmp, dest)?;
+        if let Err(e) = fs::rename(&tmp, dest) {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                ensure_writable(dest);
+                fs::rename(&tmp, dest)?;
+            } else {
+                return Err(e);
+            }
+        }
         Ok(())
     })();
     if res.is_err() {
@@ -176,6 +230,36 @@ pub fn reflink_or_copy(src: &Path, dest: &Path, mode: u32, mtime_ns: i64) -> io:
     }
     res
 }
+
+#[cfg(unix)]
+fn ensure_dir_writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(dir) {
+        let m = meta.permissions().mode();
+        if (m & 0o700) != 0o700 {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(m | 0o700));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_dir_writable(_dir: &Path) {}
+
+#[cfg(unix)]
+fn ensure_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_symlink() {
+            let m = meta.permissions().mode();
+            if (m & 0o200) == 0 {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(m | 0o200));
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_writable(_path: &Path) {}
 
 #[cfg(target_os = "macos")]
 fn try_reflink(src: &Path, dst: &Path) -> bool {
