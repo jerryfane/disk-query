@@ -57,18 +57,44 @@ fn should_enable_kitty_keyboard() -> bool {
     if std::env::var_os("DQ_TUI_NO_KITTY").is_some() {
         return false;
     }
-    if std::env::var_os("KITTY_WINDOW_ID").is_some() {
-        return true;
-    }
     if let Ok(term) = std::env::var("TERM") {
         let t = term.to_ascii_lowercase();
-        if t.contains("kitty") || t.contains("ghostty") || t.contains("wezterm") || t.contains("foot") {
+        if t == "dumb" || t == "linux" {
+            return false;
+        }
+        if t.contains("kitty")
+            || t.contains("ghostty")
+            || t.contains("wezterm")
+            || t.contains("foot")
+            || t.contains("alacritty")
+        {
             return true;
         }
     }
+    if std::env::var_os("KITTY_WINDOW_ID").is_some() || std::env::var_os("HC_TERMINAL_ID").is_some() {
+        return true;
+    }
     if let Ok(prog) = std::env::var("TERM_PROGRAM") {
         let p = prog.to_ascii_lowercase();
-        if p.contains("ghostty") || p.contains("wezterm") || p.contains("kitty") || p.contains("rio") {
+        if p.contains("herdr")
+            || p.contains("ghostty")
+            || p.contains("wezterm")
+            || p.contains("kitty")
+            || p.contains("rio")
+            || p.contains("alacritty")
+        {
+            return true;
+        }
+    }
+    if let Ok(bundle) = std::env::var("__CFBundleIdentifier") {
+        let b = bundle.to_ascii_lowercase();
+        if b.contains("herdr") || b.contains("ghostty") {
+            return true;
+        }
+    }
+    if let Ok(ct) = std::env::var("COLORTERM") {
+        let c = ct.to_ascii_lowercase();
+        if c == "truecolor" || c == "24bit" {
             return true;
         }
     }

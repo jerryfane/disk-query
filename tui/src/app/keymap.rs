@@ -35,7 +35,7 @@ const fn b(
 pub const BINDABLE: &[Bindable] = &[
     b(Action::Palette, "Command palette", &["F1", "Ctrl+Alt+P"], &[]),
     b(Action::Peek, "Peek at every key", &["Ctrl+K"], &[]),
-    b(Action::Open, "Open file…", &["Ctrl+P", "Ctrl+O"], &[]),
+    b(Action::Open, "Open file…", &["Ctrl+P", "Ctrl+O"], &["Ctrl+Alt+F"]),
     b(Action::Save, "Save file", &["Ctrl+S"], &[]),
     b(Action::SaveAll, "Save all", &[], &[]),
     b(Action::SaveWithoutFormatting, "Save without formatting", &[], &[]),
@@ -51,7 +51,7 @@ pub const BINDABLE: &[Bindable] = &[
     b(Action::GotoFile, "Open file under cursor", &["Ctrl+Alt+O"], &[]),
     b(Action::FindFile, "Find in current file", &["Ctrl+F"], &[]),
     // Ctrl+R is vim's redo in normal mode, so it is never the advertised chord.
-    b(Action::FindProject, "Find in project", &["Ctrl+Alt+F"], &["Ctrl+R"]),
+    b(Action::FindProject, "Find in project", &[], &["Ctrl+R"]),
     b(Action::FindReplace, "Replace in current file", &[], &[]),
     b(Action::FindReplaceProject, "Replace in project", &[], &[]),
     b(Action::FileNew, "New file", &["Ctrl+N"], &[]),

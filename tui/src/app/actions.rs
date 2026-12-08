@@ -147,7 +147,13 @@ impl App {
             Action::GotoFile => self.open_file_under_cursor(),
 
             // ── Search & Replace ──
-            Action::FindFile => self.open_search(SearchScope::File, false),
+            Action::FindFile => {
+                if self.active_buffer().is_some() {
+                    self.open_search(SearchScope::File, false);
+                } else {
+                    self.open_file_picker();
+                }
+            }
             Action::FindProject => self.open_search(SearchScope::Project, false),
             Action::FindReplace => self.open_search(SearchScope::File, true),
             Action::FindReplaceProject => self.open_search(SearchScope::Project, true),

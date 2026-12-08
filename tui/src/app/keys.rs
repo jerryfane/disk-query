@@ -55,7 +55,7 @@ pub(crate) const KEYS: &[KeyInfo] = &[
     KeyInfo { key: "Ctrl+Space", label: "Autocomplete (Tab accepts)", section: "Editing", where_: "editor", ids: &[], hint: None, welcome: None },
     KeyInfo { key: "Ctrl+{ALT}+S / E", label: "Fold / unfold block at cursor", section: "Editing", where_: "editor", ids: &["editor.fold", "editor.unfold"], hint: None, welcome: None },
     KeyInfo { key: "Ctrl+F", label: "Find in file (Tab to replace)", section: "Search & replace", where_: "editor", ids: &["find.file"], hint: Some(HintSpec{ pane: "editor", label: "find", rank: 3, key: None }), welcome: None },
-    KeyInfo { key: "Ctrl+{ALT}+F", label: "Find in project", section: "Search & replace", where_: "all", ids: &["find.project"], hint: None, welcome: Some(WelcomeSpec{ label: "Search the project", rank: 3, key: None }) },
+    KeyInfo { key: "Ctrl+R", label: "Find in project", section: "Search & replace", where_: "help", ids: &["find.project"], hint: None, welcome: None },
     KeyInfo { key: "Enter / Ctrl+A", label: "Replace this match / all (in replace)", section: "Search & replace", where_: "help", ids: &[], hint: None, welcome: None },
     KeyInfo { key: "Ctrl+C / W / R", label: "Case / whole word / regex (in search)", section: "Search & replace", where_: "help", ids: &[], hint: None, welcome: None },
     KeyInfo { key: "Ctrl+N", label: "New file", section: "Files & tabs", where_: "all", ids: &["file.new"], hint: None, welcome: None },

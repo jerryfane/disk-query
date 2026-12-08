@@ -1315,3 +1315,78 @@ fn status_search_vscode_path_ranking_and_explorer_size_toggle_mode() {
         assert!(!ft.show_sizes, "Name mode must restore show_sizes = false");
     }
 }
+
+#[test]
+fn cmd_f_in_file_and_cmd_shift_f_ctrl_shift_f_sidebar_shift_f_file_search() {
+    let proj = TempDir::new().unwrap();
+    let cfg = TempDir::new().unwrap();
+    let file = proj.path().join("hello.rs");
+    std::fs::write(&file, "fn hello() {\n    let target = 42;\n}\n").unwrap();
+
+    let mut app = make_app(&proj, &cfg, EntryMode::Folder, None);
+    let cmd = |code: KeyCode| {
+        AppEvent::Term(Event::Key(KeyEvent::new(code, KeyModifiers::SUPER)))
+    };
+    let cmd_shift = |code: KeyCode| {
+        AppEvent::Term(Event::Key(KeyEvent::new(
+            code,
+            KeyModifiers::SUPER | KeyModifiers::SHIFT,
+        )))
+    };
+    let ctrl_shift = |code: KeyCode| {
+        AppEvent::Term(Event::Key(KeyEvent::new(
+            code,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        )))
+    };
+
+    // 1. With no file open (Welcome screen), Cmd+F gracefully opens file picker (ListKind::Files).
+    app.handle(cmd(KeyCode::Char('f')));
+    assert!(
+        matches!(app.render_state().overlays.last(), Some(OverlayState::List(l)) if l.kind == ListKind::Files),
+        "Cmd+F with no open file should fall back to file picker"
+    );
+    app.handle(plain(KeyCode::Esc));
+
+    // 2. Open a file; Cmd+F opens SearchScope::File (even if focus is in sidebar).
+    assert!(app.open_file(&file, false));
+    app.dispatch(Action::ViewFocus); // move focus back to sidebar
+    app.handle(cmd(KeyCode::Char('f')));
+    assert!(
+        matches!(app.render_state().overlays.last(), Some(OverlayState::Search(s)) if s.scope == SearchScope::File),
+        "Cmd+F with open file should open in-file search"
+    );
+    app.handle(plain(KeyCode::Esc));
+
+    // 3. Cmd+Shift+F routes to ListKind::Files (same dialog as StatusSearch).
+    app.handle(cmd_shift(KeyCode::Char('F')));
+    assert!(
+        matches!(app.render_state().overlays.last(), Some(OverlayState::List(l)) if l.kind == ListKind::Files),
+        "Cmd+Shift+F must open ListKind::Files"
+    );
+    app.handle(plain(KeyCode::Esc));
+
+    // 4. Ctrl+Shift+F routes to ListKind::Files.
+    app.handle(ctrl_shift(KeyCode::Char('F')));
+    assert!(
+        matches!(app.render_state().overlays.last(), Some(OverlayState::List(l)) if l.kind == ListKind::Files),
+        "Ctrl+Shift+F must open ListKind::Files"
+    );
+    app.handle(plain(KeyCode::Esc));
+
+    // 5. Bare Shift+F in Files sidebar AND Servers sidebar routes to ListKind::Files.
+    app.handle(plain(KeyCode::Char('F')));
+    assert!(
+        matches!(app.render_state().overlays.last(), Some(OverlayState::List(l)) if l.kind == ListKind::Files),
+        "Shift+F in Files sidebar must open ListKind::Files"
+    );
+    app.handle(plain(KeyCode::Esc));
+
+    app.dispatch(Action::ViewServers);
+    app.handle(plain(KeyCode::Char('F')));
+    assert!(
+        matches!(app.render_state().overlays.last(), Some(OverlayState::List(l)) if l.kind == ListKind::Files),
+        "Shift+F in Servers sidebar must open ListKind::Files"
+    );
+    app.handle(plain(KeyCode::Esc));
+}
