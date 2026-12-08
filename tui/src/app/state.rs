@@ -348,6 +348,8 @@ pub(crate) struct ListState {
     /// Waiting for a background list (files, branches).
     pub request: u64,
     pub loading: bool,
+    /// True while `entries` holds dynamically-browsed external filesystem entries (`~` / `/...`).
+    pub external_entries: bool,
 }
 
 pub(crate) struct SearchUi {
@@ -454,6 +456,8 @@ pub struct App {
     pub(crate) root: PathBuf,
     pub(crate) mode: EntryMode,
     pub(crate) paths: AppPaths,
+    /// Optional home directory override (used in tests for isolated `~` expansion).
+    pub(crate) home_override: Option<PathBuf>,
     pub(crate) tx: Sender<AppEvent>,
     /// Write session/config/review files (false in some tests).
     pub(crate) persist: bool,
@@ -715,6 +719,11 @@ impl App {
 
     pub fn active_server_id(&self) -> &str {
         &self.servers.active_id
+    }
+
+    #[doc(hidden)]
+    pub fn set_home_override(&mut self, home: PathBuf) {
+        self.home_override = Some(home);
     }
 }
 

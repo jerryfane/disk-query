@@ -211,13 +211,18 @@ impl App {
                     return;
                 }
                 let entries = self.file_list_entries(&files);
+                let mut refilter = false;
                 if let Some(Overlay::List(l)) = self.overlays.last_mut()
                     && l.request == request
                 {
                     l.entries = entries;
                     l.loading = false;
+                    l.external_entries = false;
                     l.empty = "No matching files".into();
-                    Self::filter_list_entries(l);
+                    refilter = true;
+                }
+                if refilter {
+                    self.refilter_top_list();
                 }
             }
             BgMessage::SearchResults { request, groups, done } => {

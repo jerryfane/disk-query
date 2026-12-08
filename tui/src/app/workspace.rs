@@ -62,6 +62,7 @@ impl App {
             root: root.clone(),
             mode,
             paths,
+            home_override: None,
             tx,
             persist,
             user_config,
@@ -1163,6 +1164,7 @@ impl App {
         let screen = self.screen;
         let mut next = App::with_paths(target, EntryMode::Folder, self.tx.clone(), paths, self.persist);
         next.screen = screen;
+        next.home_override = self.home_override.clone();
         next.say(format!("Opened {}", core::fs::shorten_home(dir)));
         *self = next;
     }

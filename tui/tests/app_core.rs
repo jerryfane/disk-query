@@ -1390,3 +1390,144 @@ fn cmd_f_in_file_and_cmd_shift_f_ctrl_shift_f_sidebar_shift_f_file_search() {
     );
     app.handle(plain(KeyCode::Esc));
 }
+
+#[test]
+fn file_search_tilde_home_expansion_inside_outside_root_and_line_col() {
+    let fake_home = TempDir::new().unwrap();
+    let cfg = TempDir::new().unwrap();
+
+    // Workspace lives inside fake_home/work; external files live in fake_home/notes.
+    let work_root = fake_home.path().join("work");
+    let src_dir = work_root.join("src");
+    let ext_dir = fake_home.path().join("notes");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&ext_dir).unwrap();
+
+    let inside_file = src_dir.join("main.rs");
+    std::fs::write(&inside_file, "fn main() {}\n").unwrap();
+
+    let ext_file = ext_dir.join("todo.md");
+    let ext_body: String = (1..=20).map(|i| format!("line {i:02} content here\n")).collect();
+    std::fs::write(&ext_file, &ext_body).unwrap();
+
+    let (tx, _rx) = mpsc::channel();
+    let mut app = App::with_paths(
+        Target { root_dir: work_root.clone(), open_file: None, line: None, col: None },
+        EntryMode::Folder,
+        tx,
+        AppPaths::under(cfg.path()),
+        false,
+    );
+    app.handle(AppEvent::Term(Event::Resize(120, 36)));
+    app.set_home_override(fake_home.path().to_path_buf());
+
+    // Open file picker & supply workspace file list.
+    app.dispatch(Action::Open);
+    app.handle(AppEvent::Bg(Box::new(BgMessage::FileList {
+        request: 1,
+        files: vec!["src/main.rs".into()],
+    })));
+
+    // 1. Typing `~/work/src/main.rs` (inside self.root) strips root prefix and matches `src/main.rs`!
+    for ch in "~/work/src/main.rs".chars() {
+        app.handle(plain(KeyCode::Char(ch)));
+    }
+    if let Some(OverlayState::List(l)) = app.render_state().overlays.last() {
+        assert_eq!(l.items.first().map(|i| i.label.as_str()), Some("src/main.rs"));
+    } else {
+        panic!("expected Files list overlay");
+    }
+
+    // 2. Clear and type `~` -> lists direct home entries (`notes/`, `work/`), Tab drills into `~/notes/`!
+    app.handle(ctrl('u'));
+    app.handle(plain(KeyCode::Char('~')));
+    if let Some(OverlayState::List(l)) = app.render_state().overlays.last() {
+        let labels: Vec<&str> = l.items.iter().map(|i| i.label.as_str()).collect();
+        assert!(
+            labels.contains(&"~/notes/") && labels.contains(&"~/work/"),
+            "typing `~` must list home dirs, got {labels:?}"
+        );
+        // `notes/` sorts alphabetically before `work/`.
+        assert_eq!(labels[0], "~/notes/");
+    } else {
+        panic!("expected Files list overlay");
+    }
+    // Pressing Tab on `~/notes/` drills into `~/notes/` inside the search box and shows `~/notes/todo.md`.
+    app.handle(plain(KeyCode::Tab));
+    assert_eq!(app.overlay_count(), 1, "Tab on dir should autocomplete/drill inside search");
+    if let Some(OverlayState::List(l)) = app.render_state().overlays.last() {
+        assert_eq!(l.query.value, "~/notes/");
+        assert_eq!(l.items.first().map(|i| i.label.as_str()), Some("~/notes/todo.md"));
+    } else {
+        panic!("expected Files list overlay");
+    }
+
+    // Backspacing back to a relative query (`main`) restores workspace entries cleanly!
+    app.handle(ctrl('u'));
+    for ch in "main".chars() {
+        app.handle(plain(KeyCode::Char(ch)));
+    }
+    if let Some(OverlayState::List(l)) = app.render_state().overlays.last() {
+        assert_eq!(l.items.first().map(|i| i.label.as_str()), Some("src/main.rs"));
+    }
+
+    // 3. Typing `~/notes/todo.md:12:3` opens external file outside root AND jumps to line 12, col 3!
+    app.handle(ctrl('u'));
+    for ch in "~/notes/todo.md:12:3".chars() {
+        app.handle(plain(KeyCode::Char(ch)));
+    }
+    if let Some(OverlayState::List(l)) = app.render_state().overlays.last() {
+        assert_eq!(l.items.first().map(|i| i.label.as_str()), Some("~/notes/todo.md"));
+    }
+    app.handle(plain(KeyCode::Enter));
+    assert_eq!(app.overlay_count(), 0);
+    assert_eq!(app.active_path(), Some(&ext_file));
+    let st = app.render_state();
+    assert_eq!(st.status.cursor, Some(CursorPos::new(11, 2)));
+
+    // 4. Activating a dir INSIDE self.root (`~/work/src`) closes modal, opens Files sidebar,
+    //    expands `src`, and focuses it!
+    app.dispatch(Action::ViewServers);
+    app.dispatch(Action::Open);
+    for ch in "~/work/src".chars() {
+        app.handle(plain(KeyCode::Char(ch)));
+    }
+    app.handle(plain(KeyCode::Enter));
+    assert_eq!(app.overlay_count(), 0);
+    assert_eq!(app.sidebar_view(), SidebarView::Files);
+    if let SidebarBody::Files(ft) = app.render_state().sidebar.body {
+        assert!(
+            ft.rows.iter().any(|r| r.node.name == "src" && r.expanded),
+            "activating dir inside root must expand it in sidebar"
+        );
+        assert!(
+            ft.rows.iter().any(|r| r.node.name == "main.rs"),
+            "expanded dir children must be visible in sidebar"
+        );
+        let cur = ft.cursor.expect("cursor on src");
+        assert_eq!(ft.rows[cur].node.name, "src");
+    } else {
+        panic!("expected Files sidebar");
+    }
+
+    // 5. Clicking a dir OUTSIDE self.root (`~/notes/`) closes modal, switches Explorer root to
+    //    `~/notes`, and opens Files sidebar showing `todo.md`!
+    app.dispatch(Action::Open);
+    app.handle(plain(KeyCode::Char('~')));
+    let (hit, _) = render_once(&mut app, 120, 36);
+    let item0 = hit
+        .regions
+        .iter()
+        .find(|r| r.target == HitTarget::OverlayItem(0))
+        .expect("OverlayItem(0) for ~/notes/")
+        .area;
+    app.handle(mouse(MouseEventKind::Down(MouseButton::Left), item0.x, item0.y));
+    assert_eq!(app.overlay_count(), 0);
+    assert_eq!(app.sidebar_view(), SidebarView::Files);
+    if let SidebarBody::Files(ft) = app.render_state().sidebar.body {
+        assert_eq!(ft.root_name, "notes", "clicking external dir must switch Explorer root to notes");
+        assert!(ft.rows.iter().any(|r| r.node.name == "todo.md"));
+    } else {
+        panic!("expected Files sidebar");
+    }
+}

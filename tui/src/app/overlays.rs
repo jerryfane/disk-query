@@ -239,6 +239,100 @@ pub(crate) fn split_file_query(raw: &str) -> (&str, Option<usize>, Option<usize>
     (head, Some(n1.saturating_sub(1)), None)
 }
 
+fn is_windows_abs(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn normalize_slashes(s: &str) -> String {
+    s.replace('\\', "/")
+}
+
+/// Expand leading `~` / `~/...` or absolute path (`/…`, `C:\…`) to a slash-normalized path string.
+/// Returns `None` for normal workspace-relative queries.
+fn expand_file_search_query(q: &str, home: Option<&Path>) -> Option<String> {
+    if q == "~" {
+        return home.map(|h| {
+            let base = normalize_slashes(&h.to_string_lossy());
+            let base = base.trim_end_matches('/');
+            format!("{base}/")
+        });
+    }
+    if let Some(rest) = q.strip_prefix("~/").or_else(|| q.strip_prefix("~\\")) {
+        return home.map(|h| {
+            let base = normalize_slashes(&h.to_string_lossy());
+            let base = base.trim_end_matches('/');
+            format!("{base}/{}", normalize_slashes(rest))
+        });
+    }
+    if q.starts_with('/') || is_windows_abs(q) {
+        return Some(normalize_slashes(q));
+    }
+    None
+}
+
+fn shorten_with_home(path: &Path, home: Option<&Path>) -> String {
+    let p_norm = normalize_slashes(&path.to_string_lossy());
+    if let Some(h) = home {
+        let h_norm = normalize_slashes(&h.to_string_lossy());
+        let h_trim = h_norm.trim_end_matches('/');
+        if !h_trim.is_empty() {
+            if p_norm == h_trim {
+                return "~".into();
+            }
+            if let Some(rest) = p_norm.strip_prefix(h_trim).and_then(|r| r.strip_prefix('/')) {
+                return format!("~/{rest}");
+            }
+        }
+    }
+    p_norm
+}
+
+/// If `expanded` (slash-normalized) lies inside `root`, return the relative path (may be `""`).
+fn strip_root_prefix(expanded: &str, root: &Path) -> Option<String> {
+    let strip_from = |cand: &str, root_str: &str| -> Option<String> {
+        let r = root_str.trim_end_matches('/');
+        if r.is_empty() {
+            return None;
+        }
+        if cand == r {
+            return Some(String::new());
+        }
+        cand.strip_prefix(r)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .map(str::to_string)
+    };
+
+    let root_norm = normalize_slashes(&root.to_string_lossy());
+    if let Some(rel) = strip_from(expanded, &root_norm) {
+        return Some(rel);
+    }
+    // Handle macOS `/var` vs `/private/var` symlinks cleanly.
+    if let Ok(canon_root) = std::fs::canonicalize(root) {
+        let canon_root_norm = normalize_slashes(&canon_root.to_string_lossy());
+        if let Some(rel) = strip_from(expanded, &canon_root_norm) {
+            return Some(rel);
+        }
+        let exp_path = Path::new(expanded);
+        if let Ok(canon_exp) = std::fs::canonicalize(exp_path) {
+            let canon_exp_norm = normalize_slashes(&canon_exp.to_string_lossy());
+            if let Some(rel) = strip_from(&canon_exp_norm, &canon_root_norm) {
+                return Some(rel);
+            }
+        } else if let Some(parent) = exp_path.parent()
+            && let Some(leaf) = exp_path.file_name()
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            let joined = canon_parent.join(leaf);
+            let joined_norm = normalize_slashes(&joined.to_string_lossy());
+            if let Some(rel) = strip_from(&joined_norm, &canon_root_norm) {
+                return Some(rel);
+            }
+        }
+    }
+    None
+}
+
 /// Return `(group_index, header_flat_index)` for the group containing `target`.
 fn search_group_at(groups: &[SearchFileGroup], target: usize) -> Option<(usize, usize)> {
     let mut flat = 0usize;
@@ -423,6 +517,7 @@ impl App {
             stack: Vec::new(),
             request: req,
             loading: true,
+            external_entries: false,
         };
         Self::filter_list_entries(&mut list);
         self.overlays.push(Overlay::List(Box::new(list)));
@@ -606,6 +701,7 @@ impl App {
             stack: Vec::new(),
             request: 0,
             loading: false,
+            external_entries: false,
         };
         Self::filter_list_entries(&mut list);
         self.overlays.push(Overlay::List(Box::new(list)));
@@ -628,6 +724,7 @@ impl App {
             stack: Vec::new(),
             request: req,
             loading: true,
+            external_entries: false,
         };
         self.overlays.push(Overlay::List(Box::new(list)));
         let root = self.root.clone();
@@ -729,15 +826,29 @@ impl App {
 
     // ── List filtering & live preview ──
 
-    pub(crate) fn filter_list_entries(list: &mut ListState) {
-        let q = if list.purpose == ListPurpose::OpenFile {
-            split_file_query(&list.query.value).0
-        } else {
-            list.query.value.trim()
-        };
+    pub(crate) fn active_home_dir(&self) -> Option<PathBuf> {
+        if let Some(h) = &self.home_override {
+            return Some(h.clone());
+        }
+        if self.is_remote() {
+            if let Some(entry) = self.servers.entries.iter().find(|e| e.id == self.servers.active_id)
+                && !entry.root.is_empty()
+                && entry.root != "~"
+            {
+                return Some(PathBuf::from(&entry.root));
+            }
+            return Some(self.root.clone());
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    }
+
+    fn filter_file_entries_with_query(list: &mut ListState, q: &str) {
         if q.is_empty() {
             list.filtered = (0..list.entries.len()).map(|i| (i, Vec::new())).collect();
-        } else if list.kind == ListKind::Files {
+        } else {
             let mut scored: Vec<(usize, i32, usize, Vec<usize>)> = Vec::new();
             for (idx, entry) in list.entries.iter().enumerate() {
                 if let Some((score, matched)) = core::search::fuzzy_match_path(q, &entry.item.label) {
@@ -746,6 +857,152 @@ impl App {
             }
             scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)).then(a.0.cmp(&b.0)));
             list.filtered = scored.into_iter().map(|(i, _, _, m)| (i, m)).collect();
+        }
+        list.selected = 0;
+        list.scroll = 0;
+    }
+
+    fn browse_external_path(
+        &self,
+        expanded: &str,
+        raw_q: &str,
+        home: Option<&Path>,
+    ) -> (Vec<ListEntry>, Vec<(usize, Vec<usize>)>) {
+        if self.is_remote() {
+            let trimmed = expanded.trim_end_matches('/');
+            if trimmed.is_empty() {
+                return (Vec::new(), Vec::new());
+            }
+            let target = PathBuf::from(expanded);
+            let label = shorten_with_home(&target, home);
+            let entry = ListEntry {
+                item: ListItem {
+                    label,
+                    detail: String::new(),
+                    hint: "remote".into(),
+                    checked: self.active_path() == Some(&target),
+                    has_children: false,
+                    matched: Vec::new(),
+                },
+                payload: Payload::Path(target),
+            };
+            return (vec![entry], vec![(0, Vec::new())]);
+        }
+
+        let path = PathBuf::from(expanded);
+        let ends_sep = raw_q == "~" || raw_q.ends_with('/') || raw_q.ends_with('\\');
+
+        let (scan_dir, leaf_query, exact_target): (Option<PathBuf>, String, Option<PathBuf>) =
+            if ends_sep && path.is_dir() {
+                (Some(path), String::new(), None)
+            } else if !ends_sep && (path.is_file() || path.is_dir()) {
+                let leaf = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (path.parent().map(Path::to_path_buf), leaf, Some(path))
+            } else if let Some((parent_str, leaf)) = expanded.rsplit_once('/') {
+                let parent_path = if parent_str.is_empty() {
+                    PathBuf::from("/")
+                } else if is_windows_abs(parent_str) && parent_str.len() == 2 {
+                    PathBuf::from(format!("{parent_str}/"))
+                } else {
+                    PathBuf::from(parent_str)
+                };
+                let dir = parent_path.is_dir().then_some(parent_path);
+                (dir, leaf.to_string(), None)
+            } else {
+                (None, String::new(), None)
+            };
+
+        let Some(dir) = scan_dir else {
+            return (Vec::new(), Vec::new());
+        };
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            return (Vec::new(), Vec::new());
+        };
+
+        let show_hidden = self.config.show_dotfiles || leaf_query.starts_with('.');
+        let mut raw_items: Vec<(i32, bool, String, ListEntry, Vec<usize>)> = Vec::new();
+        for dent in read_dir.flatten() {
+            let name = dent.file_name().to_string_lossy().into_owned();
+            if name.is_empty() || (!show_hidden && name.starts_with('.')) {
+                continue;
+            }
+            let entry_path = dent.path();
+            let is_dir = entry_path.is_dir();
+            let mut label = shorten_with_home(&entry_path, home);
+            if is_dir && !label.ends_with('/') {
+                label.push('/');
+            }
+            let prefix_chars = label
+                .trim_end_matches('/')
+                .rsplit_once('/')
+                .map(|(head, _)| head.chars().count() + 1)
+                .unwrap_or(0);
+            let is_exact = exact_target.as_ref().is_some_and(|e| e == &entry_path);
+
+            let (score, matched) = if leaf_query.is_empty() {
+                (0, Vec::new())
+            } else if let Some((s, m)) = core::search::fuzzy_match_path(&leaf_query, &name) {
+                let shifted: Vec<usize> = m.into_iter().map(|i| i + prefix_chars).collect();
+                (s + if is_exact { 500_000 } else { 0 }, shifted)
+            } else if is_exact {
+                (500_000, Vec::new())
+            } else {
+                continue;
+            };
+
+            let item = ListItem {
+                label: label.clone(),
+                detail: String::new(),
+                hint: if is_dir { "dir".into() } else { String::new() },
+                checked: !is_dir && self.active_path() == Some(&entry_path),
+                has_children: is_dir,
+                matched: Vec::new(),
+            };
+            raw_items.push((
+                score,
+                is_dir,
+                name.to_lowercase(),
+                ListEntry { item, payload: Payload::Path(entry_path) },
+                matched,
+            ));
+        }
+
+        if leaf_query.is_empty() {
+            raw_items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        } else {
+            raw_items.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.2.len().cmp(&b.2.len()))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+        }
+        raw_items.truncate(500);
+
+        let mut entries = Vec::with_capacity(raw_items.len());
+        let mut filtered = Vec::with_capacity(raw_items.len());
+        for (idx, (_, _, _, entry, matched)) in raw_items.into_iter().enumerate() {
+            entries.push(entry);
+            filtered.push((idx, matched));
+        }
+        (entries, filtered)
+    }
+
+    pub(crate) fn filter_list_entries(list: &mut ListState) {
+        if list.kind == ListKind::Files {
+            let q = if list.purpose == ListPurpose::OpenFile {
+                split_file_query(&list.query.value).0.to_string()
+            } else {
+                list.query.value.trim().to_string()
+            };
+            Self::filter_file_entries_with_query(list, &q);
+            return;
+        }
+        let q = list.query.value.trim();
+        if q.is_empty() {
+            list.filtered = (0..list.entries.len()).map(|i| (i, Vec::new())).collect();
         } else {
             let mut scored: Vec<(usize, i64, Vec<usize>)> = Vec::new();
             for (idx, entry) in list.entries.iter().enumerate() {
@@ -766,11 +1023,11 @@ impl App {
     }
 
     pub(crate) fn refilter_top_list(&mut self) {
-        let is_palette = matches!(
-            self.overlays.last(),
-            Some(Overlay::List(l)) if l.purpose == ListPurpose::Palette
-        );
-        if is_palette {
+        let purpose = match self.overlays.last() {
+            Some(Overlay::List(l)) => l.purpose.clone(),
+            _ => return,
+        };
+        if purpose == ListPurpose::Palette {
             let cmds = self.build_palette_commands();
             if let Some(Overlay::List(list)) = self.overlays.last_mut() {
                 if list.query.value.trim().is_empty() {
@@ -784,6 +1041,89 @@ impl App {
                         .collect();
                 }
                 Self::filter_list_entries(list);
+            }
+        } else if purpose == ListPurpose::OpenFile {
+            let raw_q = match self.overlays.last() {
+                Some(Overlay::List(l)) => split_file_query(&l.query.value).0.to_string(),
+                _ => return,
+            };
+            let home = self.active_home_dir();
+            if let Some(expanded) = expand_file_search_query(&raw_q, home.as_deref()) {
+                if let Some(rel_q) = strip_root_prefix(&expanded, &self.root) {
+                    let need_restore = matches!(
+                        self.overlays.last(),
+                        Some(Overlay::List(l)) if l.external_entries
+                    );
+                    let restored = need_restore
+                        .then(|| self.file_list.as_deref().map(|f| self.file_list_entries(f)).unwrap_or_default());
+                    let is_remote = self.is_remote();
+                    let matched_inside = if let Some(Overlay::List(list)) = self.overlays.last_mut() {
+                        if let Some(entries) = restored {
+                            list.entries = entries;
+                            list.external_entries = false;
+                        }
+                        Self::filter_file_entries_with_query(list, &rel_q);
+                        // If the user typed an explicit `~` or `/` path to an existing subdir
+                        // inside `self.root`, surface that folder as a clickable/enterable entry too!
+                        let exp_path = PathBuf::from(&expanded);
+                        if !is_remote && !rel_q.is_empty() && exp_path.is_dir() && exp_path != self.root {
+                            let mut lbl = rel_q.trim_end_matches('/').to_string();
+                            lbl.push('/');
+                            let dir_idx = list.entries.len();
+                            list.entries.push(ListEntry {
+                                item: ListItem {
+                                    label: lbl,
+                                    detail: String::new(),
+                                    hint: "dir".into(),
+                                    checked: false,
+                                    has_children: true,
+                                    matched: Vec::new(),
+                                },
+                                payload: Payload::Path(exp_path),
+                            });
+                            list.filtered.insert(0, (dir_idx, Vec::new()));
+                            list.external_entries = true;
+                        }
+                        !list.filtered.is_empty() || rel_q.is_empty()
+                    } else {
+                        false
+                    };
+                    if !matched_inside && !self.is_remote() {
+                        let (entries, filtered) = self.browse_external_path(&expanded, &raw_q, home.as_deref());
+                        if !entries.is_empty()
+                            && let Some(Overlay::List(list)) = self.overlays.last_mut()
+                        {
+                            list.entries = entries;
+                            list.filtered = filtered;
+                            list.selected = 0;
+                            list.scroll = 0;
+                            list.external_entries = true;
+                        }
+                    }
+                } else {
+                    let (entries, filtered) = self.browse_external_path(&expanded, &raw_q, home.as_deref());
+                    if let Some(Overlay::List(list)) = self.overlays.last_mut() {
+                        list.entries = entries;
+                        list.filtered = filtered;
+                        list.selected = 0;
+                        list.scroll = 0;
+                        list.external_entries = true;
+                    }
+                }
+            } else {
+                let need_restore = matches!(
+                    self.overlays.last(),
+                    Some(Overlay::List(l)) if l.external_entries
+                );
+                let restored = need_restore
+                    .then(|| self.file_list.as_deref().map(|f| self.file_list_entries(f)).unwrap_or_default());
+                if let Some(Overlay::List(list)) = self.overlays.last_mut() {
+                    if let Some(entries) = restored {
+                        list.entries = entries;
+                        list.external_entries = false;
+                    }
+                    Self::filter_list_entries(list);
+                }
             }
         } else if let Some(Overlay::List(list)) = self.overlays.last_mut() {
             Self::filter_list_entries(list);
@@ -1221,6 +1561,37 @@ impl App {
                         "drop",
                         true,
                     );
+                }
+                true
+            }
+            KeyCode::Tab
+                if matches!(
+                    self.overlays.last(),
+                    Some(Overlay::List(l)) if l.purpose == ListPurpose::OpenFile
+                ) =>
+            {
+                let dir_path = match self.overlays.last() {
+                    Some(Overlay::List(l)) => l
+                        .filtered
+                        .get(l.selected)
+                        .and_then(|(idx, _)| l.entries.get(*idx))
+                        .and_then(|e| match &e.payload {
+                            Payload::Path(p) if !self.is_remote() && p.is_dir() => Some(p.clone()),
+                            _ => None,
+                        }),
+                    _ => None,
+                };
+                if let Some(p) = dir_path {
+                    let home = self.active_home_dir();
+                    let mut next = shorten_with_home(&p, home.as_deref());
+                    if !next.ends_with('/') {
+                        next.push('/');
+                    }
+                    if let Some(Overlay::List(l)) = self.overlays.last_mut() {
+                        l.query.cursor = next.chars().count();
+                        l.query.value = next;
+                    }
+                    self.refilter_top_list();
                 }
                 true
             }
@@ -2101,8 +2472,67 @@ impl App {
         }
     }
 
+    fn open_dir_in_sidebar(&mut self, dir: PathBuf) {
+        self.sidebar_visible = true;
+        self.sidebar_view = SidebarView::Files;
+        self.focus = Focus::Tree;
+
+        let inside_root = dir == self.root
+            || dir.starts_with(&self.root)
+            || (!self.is_remote()
+                && std::fs::canonicalize(&self.root).ok().is_some_and(|cr| {
+                    std::fs::canonicalize(&dir)
+                        .ok()
+                        .is_some_and(|cd| cd == cr || cd.starts_with(&cr))
+                }));
+
+        if inside_root {
+            let target = if dir == self.root || dir.starts_with(&self.root) {
+                dir
+            } else if let (Ok(cr), Ok(cd)) =
+                (std::fs::canonicalize(&self.root), std::fs::canonicalize(&dir))
+            {
+                cd.strip_prefix(&cr).map(|rel| self.root.join(rel)).unwrap_or(dir)
+            } else {
+                dir
+            };
+            if target == self.root {
+                self.refresh_tree();
+                self.tree.cursor = 0;
+                self.tree.scroll = 0;
+            } else {
+                self.tree.expanded.insert(target.clone());
+                let mut cur = target.parent();
+                while let Some(anc) = cur {
+                    if anc == self.root {
+                        break;
+                    }
+                    if anc.starts_with(&self.root) {
+                        self.tree.expanded.insert(anc.to_path_buf());
+                        cur = anc.parent();
+                    } else {
+                        break;
+                    }
+                }
+                self.refresh_tree();
+                if let Some(idx) = self.tree.rows.iter().position(|n| n.path == target) {
+                    self.tree.cursor = idx;
+                    self.keep_tree_visible();
+                }
+            }
+        } else if self.is_remote() {
+            let sid = self.servers.active_id.clone();
+            self.connect_server_at(&sid, Some(dir));
+        } else {
+            self.switch_workspace(&dir, false);
+            self.sidebar_visible = true;
+            self.sidebar_view = SidebarView::Files;
+            self.focus = Focus::Tree;
+        }
+    }
+
     pub(crate) fn activate_list_selected(&mut self) {
-        let (purpose, payload, file_jump) = {
+        let (purpose, payload, is_dir_entry, file_jump) = {
             let Some(Overlay::List(l)) = self.overlays.last() else { return };
             let Some(&(idx, _)) = l.filtered.get(l.selected) else { return };
             let Some(entry) = l.entries.get(idx) else { return };
@@ -2112,7 +2542,7 @@ impl App {
             } else {
                 None
             };
-            (l.purpose.clone(), entry.payload.clone(), jump)
+            (l.purpose.clone(), entry.payload.clone(), entry.item.has_children, jump)
         };
 
         // Palette submenu drills in instead of closing.
@@ -2153,7 +2583,9 @@ impl App {
                 CommandAction::Children(_) => {}
             },
             (ListPurpose::OpenFile, Payload::Path(p)) => {
-                if self.open_file(&p, false)
+                if is_dir_entry || (!self.is_remote() && p.is_dir()) {
+                    self.open_dir_in_sidebar(p);
+                } else if self.open_file(&p, false)
                     && let Some((line, col)) = file_jump
                 {
                     self.goto_pos(line, col);
