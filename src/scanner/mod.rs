@@ -10,8 +10,8 @@ use rustc_hash::FxHashSet;
 #[cfg(target_os = "macos")]
 use crate::format::FLAG_COW_SHARED;
 #[cfg(not(windows))]
-use crate::format::{FLAG_HARDLINK_DEDUP, FLAG_MULTI_LINK, KIND_OTHER, KIND_SYMLINK};
-use crate::format::{FLAG_READ_ERROR, KIND_DIR, KIND_FILE};
+use crate::format::{KIND_OTHER, KIND_SYMLINK};
+use crate::format::{FLAG_HARDLINK_DEDUP, FLAG_MULTI_LINK, FLAG_READ_ERROR, KIND_DIR, KIND_FILE};
 use crate::git::GitIgnoreRules;
 use crate::platform::{canonicalize_clean, home_dir, os_str_bytes, path_bytes};
 
@@ -889,6 +889,7 @@ struct WinWorkerCtx<'a> {
     root_dev: u64,
     opts: &'a ScanOptions,
     local_q: &'a Worker<DirTask>,
+    hardlinks: &'a ShardedInodeSet,
     pending: &'a AtomicUsize,
     idle_workers: &'a AtomicUsize,
     read_errors: &'a AtomicUsize,
@@ -918,8 +919,14 @@ fn walk_open_win_handle(
     let res = windows::read_dir_handle_visit(
         handle,
         ctx.scratch,
-        |name, kind, self_alloc, self_size, mtime_sec, inode| {
+        |name, kind, mut self_alloc, mut self_size, mtime_sec, inode| {
             if kind == KIND_FILE {
+                let mut flags = KIND_FILE;
+                if inode != 0 && !ctx.hardlinks.insert(ctx.root_dev, inode) {
+                    flags |= FLAG_HARDLINK_DEDUP | FLAG_MULTI_LINK;
+                    self_alloc = 0;
+                    self_size = 0;
+                }
                 dir_files += 1;
                 dir_bytes = dir_bytes.saturating_add(self_alloc);
                 ctx.slab.push_node(
@@ -928,7 +935,7 @@ fn walk_open_win_handle(
                         parent_ref,
                         name_offset: 0,
                         name_len: 0,
-                        flags: KIND_FILE,
+                        flags,
                         self_alloc,
                         self_size,
                         mtime_sec,
@@ -1310,7 +1317,7 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
 
                     #[cfg(windows)]
                     {
-                        let _ = (&hardlinks, &visited_cross_dirs, root_is_slash);
+                        let _ = (&visited_cross_dirs, root_is_slash);
                         let p = PathBuf::from(crate::platform::bytes_to_os_string(&task.path_bytes));
                         match windows::open_dir_handle_abs(&p) {
                             Ok(dir_h) => {
@@ -1322,6 +1329,7 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
                                     root_dev,
                                     opts: &opts,
                                     local_q: &local_q,
+                                    hardlinks: &hardlinks,
                                     pending: &pending,
                                     idle_workers: &idle_workers,
                                     read_errors: &read_errors,
@@ -1412,7 +1420,7 @@ pub fn scan_tree(root: &Path, options: &ScanOptions) -> Result<ScanResult, std::
         read_errors: read_errors.load(Ordering::Relaxed),
         duration_ms,
         one_file_system: options.one_file_system,
-        has_multilink: true,
+        has_multilink: !cfg!(windows),
         has_cow_bit: false,
     })
 }
